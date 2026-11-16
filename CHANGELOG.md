@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — Android recovery and native history (2026-11-17, unpublished)
+
+- Persist opt-in Android enabled/session/configuration/history state and SOS claims with Android Keystore AES-GCM in credential-protected, non-backed-up storage. Revoke before teardown on disable, logout, account/credential changes, expiry and native authentication rejection.
+- Add an unlock-gated boot receiver and saved-state service restart; preserve enabled native processing when the WebView detaches, and adopt recovered GATT ownership before foreground measurements. Retain the connectedDevice notification/permission requirements and fail closed on teardown failure.
+- Port native BP/PO history parsing, System ID serial discovery, independent response/failure state, SOS-priority serialized ATT work, oldest-first/batch uploads, time-zone adjustment and account/watch/type success cursors from iOS.
+- Add mocked JVM policy/history and production-service/boot tests, host Android lifecycle/authentication regressions, and explicit Android mechanism/physical-validation documentation. Settings Force stop and Active apps Stop are distinct limitations; no companion association or scan-start exemption is assumed.
+- Preserve iOS native sources and existing host BLE lease/navigation protections. Physical Android recovery validation remains pending; no app installation, live request or publication was performed.
+
 ## 0.3.0 — iOS native recovery (unpublished)
 
 - Add native launch bootstrap and a process-wide Cordova/shared-manager instance with a stable Core Bluetooth restoration identifier.

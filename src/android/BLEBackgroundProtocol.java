@@ -6,6 +6,8 @@ import org.json.JSONObject;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** Serialized by the host's main looper. No Android, device-family or backend dependency. */
 public final class BLEBackgroundProtocol {
@@ -19,7 +21,7 @@ public final class BLEBackgroundProtocol {
         String id = UUID.randomUUID().toString();
         long lastReceived;
         int attempts;
-        boolean pending;
+        boolean pending, acknowledged, restored, unclaimed;
         JSONObject context;
     }
     private static final class Write {
@@ -27,13 +29,56 @@ public final class BLEBackgroundProtocol {
         int timeout;
         Incident incident;
         JSONObject details;
+        BooleanSupplier allowed;
+        Consumer<Done> operation;
+        Done completion;
     }
     public final JSONObject configuration;
     private final Host host;
     private final Map<String, Incident> incidents = new HashMap<>();
-    private final ArrayDeque<Write> writes = new ArrayDeque<>();
+    private final LinkedList<Write> writes = new LinkedList<>();
     private byte[] pending = new byte[0];
     private boolean writing;
+    public interface Persistence { boolean save(JSONObject incidents); }
+    public Persistence persistence;
+    public Consumer<byte[]> validatedFrame;
+    public JSONObject incidentSnapshot() {
+        JSONObject result = new JSONObject();
+        for (Map.Entry<String, Incident> entry : incidents.entrySet()) {
+            Incident value = entry.getValue();
+            try { result.put(entry.getKey(), object("incidentId", value.id, "lastReceived", value.lastReceived,
+                "attempts", value.attempts, "context", value.context, "acknowledged", value.acknowledged, "unclaimed", value.unclaimed)); }
+            catch (JSONException error) { throw new IllegalStateException(error); }
+        }
+        return result;
+    }
+    public void restoreIncidents(JSONObject saved) throws JSONException {
+        if (saved == null) return;
+        Map<String, Incident> restored = new HashMap<>();
+        JSONArray rules = configuration.getJSONArray("rules");
+        for (int index = 0; index < rules.length(); index++) {
+            String id = rules.getJSONObject(index).getString("id");
+            if (!saved.has(id)) continue;
+            JSONObject value = saved.getJSONObject(id); Incident incident = new Incident();
+            try { incident.id = UUID.fromString(value.getString("incidentId")).toString(); }
+            catch (IllegalArgumentException error) { throw new JSONException("Invalid incident ID."); }
+            incident.attempts = integer(value, "attempts", 0, 10, -1);
+            require(value.opt("lastReceived") instanceof Number && value.optLong("lastReceived") >= 0 &&
+                value.opt("acknowledged") instanceof Boolean && value.opt("unclaimed") instanceof Boolean, "Invalid incident ledger.");
+            incident.lastReceived = value.getLong("lastReceived"); incident.context = value.getJSONObject("context");
+            incident.acknowledged = value.getBoolean("acknowledged"); incident.unclaimed = value.getBoolean("unclaimed");
+            incident.restored = true; restored.put(id, incident);
+        }
+        incidents.clear(); incidents.putAll(restored);
+    }
+    private boolean persist() { return persistence == null || persistence.save(incidentSnapshot()); }
+    public void enqueueOperation(BooleanSupplier allowed, Consumer<Done> operation, Done completion) {
+        Write job = new Write(); job.allowed = allowed; job.operation = operation; job.completion = completion;
+        writes.addLast(job); pump();
+    }
+    public void enqueueCommand(byte[] bytes, BooleanSupplier allowed, Runnable started, Done completion) {
+        enqueueOperation(allowed, done -> { started.run(); host.write(bytes, 3000, done); }, completion);
+    }
 
     public BLEBackgroundProtocol(JSONObject options, Host host) throws JSONException {
         configuration = validate(options);
@@ -127,6 +172,12 @@ public final class BLEBackgroundProtocol {
                 }
             }
         }
+        if (o.has("restoration")) {
+            JSONObject scope = o.getJSONObject("restoration");
+            require(scope.opt("accountId") instanceof String && !scope.optString("accountId").isEmpty() &&
+                scope.opt("expiresAt") instanceof Number && Double.isFinite(scope.optDouble("expiresAt")) && scope.optDouble("expiresAt") > 0,
+                "restoration requires an accountId and credential expiry.");
+        }
         return o;
     }
     public void resetStream() { pending = new byte[0]; }
@@ -163,26 +214,39 @@ public final class BLEBackgroundProtocol {
                     if (matches(rule, frame)) { accept(rule, frame, now, context); break; }
                 }
             } catch (JSONException e) { throw new IllegalStateException(e); }
+            if (validatedFrame != null) validatedFrame.accept(frame);
         }
     }
     private void accept(JSONObject rule, byte[] frame, long now, JSONObject context) throws JSONException {
         String id = rule.getString("id"); Incident old = incidents.get(id);
-        boolean fresh = old == null || now - old.lastReceived >= rule.optInt("quietPeriodMs", 5000) && !old.pending;
+        boolean fresh = old == null || (!old.restored || old.acknowledged) && now - old.lastReceived >= rule.optInt("quietPeriodMs", 5000) && !old.pending;
         final Incident incident = fresh ? new Incident() : old;
         if (fresh) { incident.context = copy(context); incidents.put(id, incident); }
-        incident.lastReceived = now;
+        incident.lastReceived = now; incident.restored = false;
         JSONObject details = copy(incident.context);
         details.put("deviceId", configuration.getString("deviceId")).put("ruleId", id).put("incidentId", incident.id);
         if (configuration.has("metadata")) details.put("metadata", configuration.getJSONObject("metadata"));
         if (configuration.optBoolean("includePayload")) { JSONArray payload = new JSONArray(); for (byte b : frame) payload.put(b & 255); details.put("payload", payload); }
-        host.event(fresh ? "notification_received" : "notification_repeated", details);
         JSONObject ack = rule.getJSONObject("acknowledgement");
-        if (!"none".equals(ack.getString("mode")) && !incident.pending && incident.attempts < ack.optInt("maxAttempts", 3)) {
-            incident.pending = true; incident.attempts++;
+        boolean shouldWrite = !"none".equals(ack.getString("mode")) && !incident.pending && incident.attempts < ack.optInt("maxAttempts", 3);
+        if (shouldWrite) incident.attempts++;
+        boolean unclaimed = incident.unclaimed; incident.unclaimed = false;
+        if (!persist()) {
+            if (shouldWrite) incident.attempts--;
+            incident.unclaimed = fresh || unclaimed;
+            host.event("incident_persistence_failed", new JSONObject()); return;
+        }
+        fresh |= unclaimed;
+        host.event(fresh ? "notification_received" : "notification_repeated", details);
+        if (shouldWrite) {
+            incident.pending = true;
             Write job = new Write(); job.bytes = frame.clone(); job.incident = incident;
             if ("fixed".equals(ack.getString("mode"))) { JSONArray values = ack.getJSONArray("bytes"); job.bytes = new byte[values.length()]; for (int i = 0; i < values.length(); i++) job.bytes[i] = (byte)values.getInt(i); }
             job.timeout = ack.optInt("timeoutMs", 3000); job.details = copy(details); job.details.put("attempt", incident.attempts);
-            host.event("acknowledgement_queued", job.details); writes.add(job); pump();
+            host.event("acknowledgement_queued", job.details);
+            int position = 0;
+            while (position < writes.size() && writes.get(position).incident != null) position++;
+            writes.add(position, job); pump();
         }
         if (fresh) {
             if (configuration.has("reporting")) {
@@ -200,12 +264,25 @@ public final class BLEBackgroundProtocol {
     }
     private void pump() {
         if (writing || writes.isEmpty()) return;
-        writing = true; Write job = writes.peek(); final boolean[] completed = {false};
-        host.event("acknowledgement_started", job.details);
-        host.write(job.bytes.clone(), job.timeout, error -> {
-            if (completed[0]) return; completed[0] = true; job.incident.pending = false;
-            host.event(error == null ? "acknowledgement_written" : "acknowledgement_failed", error == null ? job.details : withError(job.details, error));
-            writes.remove(); writing = false; pump();
-        });
+        Write job = writes.removeFirst();
+        if (job.allowed != null && !job.allowed.getAsBoolean()) { job.completion.complete("Command cancelled."); pump(); return; }
+        writing = true; final boolean[] completed = {false};
+        Done completion = error -> {
+            if (completed[0]) return; completed[0] = true;
+            if (job.incident != null) {
+                job.incident.pending = false;
+                if (error == null) {
+                    boolean previous = job.incident.acknowledged; job.incident.acknowledged = true;
+                    if (!persist()) { job.incident.acknowledged = previous; host.event("incident_completion_persistence_failed", new JSONObject()); }
+                }
+                host.event(error == null ? "acknowledgement_written" : "acknowledgement_failed", error == null ? job.details : withError(job.details, error));
+            } else job.completion.complete(error);
+            writing = false; pump();
+        };
+        if (job.incident == null) job.operation.accept(completion);
+        else {
+            host.event("acknowledgement_started", job.details);
+            host.write(job.bytes.clone(), job.timeout, completion);
+        }
     }
 }

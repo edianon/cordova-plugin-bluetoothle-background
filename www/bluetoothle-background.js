@@ -22,7 +22,7 @@ exports.suspend = function () { return call('backgroundStop', { disarm: false })
 exports.getStatus = function () { return call('backgroundGetStatus'); };
 exports.clearEvents = function () { return call('backgroundClearEvents'); };
 exports.preflight = function () { return call('backgroundPreflight'); };
-// iOS only. Empty session revokes recovery, including when no UI/service exists.
+// Empty session revokes native iOS/Android recovery, including when no monitor UI exists.
 exports.setSession = function (session) { return call('backgroundSetSession', session); };
 exports.setUrionBPHistory = function (options) { return call('backgroundSetUrionBPHistory', options); };
 exports.prepareAccessorySetup = function () { return call('backgroundPrepareAccessorySetup'); };

@@ -28,6 +28,7 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
     private final ThreadPoolExecutor logWriter = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardOldestPolicy());
     private JSONObject configuration;
+    private BLEBackgroundRecovery recovery;
     private BLEBackgroundService service;
     private boolean visible = true, bound, destroyed, stopDisarms;
     private int callbackEpoch;
@@ -54,11 +55,25 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
             @Override public void stopNative(BLEBackgroundProtocol.Done done) { if (service == null) done.complete(null); else service.suspend(done); }
             @Override public void failure(String error) { record("handoff_failed", BLEBackgroundProtocol.object("error", error)); }
         });
+        main.post(() -> {
+            try {
+                recovery = BLEBackgroundStore.recovery(cordova.getContext());
+                service = BLEBackgroundService.instance;
+                if (service != null) {
+                    configuration = service.configuration();
+                    service.attach(this);
+                    ownership.adoptRecovered(recovery.active(BLEBackgroundService.now()), service.ownsBluetooth());
+                    // Gate parent APIs before asynchronous frontend startup; a fresh parent has no clients to retire.
+                    ownership.suspend(false, error -> { if (error != null) record("teardown_failed", new JSONObject()); });
+                }
+            } catch (Exception error) { record("recovery_storage_unavailable", new JSONObject()); }
+        });
     }
     @Override public boolean execute(String action, JSONArray args, CallbackContext callback) throws JSONException {
         // Parent operations and lifecycle ownership transitions share one main-loop gate.
         main.post(() -> {
             if (destroyed) { callback.error("Bluetooth plugin was destroyed."); return; }
+            if (service != null) service.attach(this);
             try {
                 if (action.startsWith("background")) { background(action, args.optJSONObject(0), callback); return; }
                 if (ownership.ownsBluetooth) { callback.error("Background Bluetooth owns the connection. Await suspend() before foreground operations."); return; }
@@ -84,17 +99,44 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
         return Build.VERSION.SDK_INT >= 26 && cordova.getContext().getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) && manager != null && manager.getAdapter() != null;
     }
     private JSONObject status() {
+        if (configuration != null && configuration.has("restoration") && (recovery == null || !recovery.active(BLEBackgroundService.now()))) ownership.armed = false;
         return BLEBackgroundProtocol.object("available", supported(), "configured", configuration != null, "armed", ownership.armed,
             "ownsBluetooth", ownership.ownsBluetooth, "monitoring", service != null && service.monitoring,
-            "restorationSupported", false, "events", new JSONArray(events));
+            "restorationSupported", supported(), "recoveryArmed", recovery != null && recovery.active(BLEBackgroundService.now()),
+            "restored", service != null && service.restored, "deviceId", configuration == null ? "" : configuration.optString("deviceId"), "events", new JSONArray(events));
     }
     private void background(String action, JSONObject options, CallbackContext callback) throws Exception {
         switch (action) {
             case "backgroundConfigure":
                 if (!visible || ownership.ownsBluetooth || startCallback != null || !stopCallbacks.isEmpty()) throw new IllegalStateException("Configure in the foreground after ownership has ended.");
                 JSONObject validated = BLEBackgroundProtocol.validate(options);
+                if (recovery == null) recovery = BLEBackgroundStore.recovery(cordova.getContext());
+                ownership.armed = false;
+                if (validated.has("restoration")) recovery.configure(validated, BLEBackgroundService.now()); else recovery.revoke();
                 if (service != null) service.configure(validated, this);
                 configuration = validated; record("configured", new JSONObject()); callback.success(status()); break;
+            case "backgroundSetSession":
+                if (recovery == null) recovery = BLEBackgroundStore.recovery(cordova.getContext());
+                boolean changed;
+                try { changed = recovery.setSession(options, BLEBackgroundService.now()); }
+                catch (Exception error) {
+                    cancelStart("Session synchronization failed.");
+                    ownership.armed = false;
+                    if (service != null) service.revoke();
+                    throw error;
+                }
+                if (changed) {
+                    cancelStart("The signed-in session changed.");
+                    ownership.armed = false; configuration = null;
+                    if (service != null) service.revoke();
+                    ownership.suspend(true, error -> {
+                        if (error == null) { releaseService(); callback.success(status()); } else callback.error(error);
+                    });
+                } else { if (service != null) service.refreshExpiry(); callback.success(status()); }
+                break;
+            case "backgroundSetUrionBPHistory":
+                if (!visible || ownership.ownsBluetooth || recovery == null) throw new IllegalStateException("Prepare history while visible with ownership released.");
+                recovery.setHistory(options, BLEBackgroundService.now()); callback.success(status()); break;
             case "backgroundStart":
                 if (!visible || !supported() || configuration == null || ownership.ownsBluetooth || !stopCallbacks.isEmpty()) throw new IllegalStateException("Start while visible with Bluetooth configured and ownership released.");
                 if (startCallback != null) throw new IllegalStateException("Service preparation is already pending.");
@@ -106,6 +148,11 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
                 break;
             case "backgroundStop":
                 if (!visible && (options == null || !options.optBoolean("disarm"))) throw new IllegalStateException("Suspend foreground ownership while the app is visible.");
+                if (options != null && options.optBoolean("disarm")) {
+                    ownership.armed = false;
+                    try { if (recovery == null) recovery = BLEBackgroundStore.recovery(cordova.getContext()); recovery.revoke(); }
+                    finally { if (service != null) service.revoke(); }
+                }
                 cancelStart("Monitoring preparation was cancelled.");
                 stopDisarms |= options != null && options.optBoolean("disarm");
                 stopCallbacks.add(callback);
@@ -152,10 +199,21 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
                 if (startCallback != request) return;
                 if (!enabledOK || !enabled.optBoolean("isEnabled")) { cancelStart("Enable Bluetooth before arming background monitoring."); return; }
                 if (!visible || destroyed) { cancelStart("Start monitoring while the app is visible."); return; }
-                if (service != null) { ownership.arm(); startCallback = null; request.success(status()); return; }
+                if (service != null) {
+                    try { arm(); startCallback = null; request.success(status()); }
+                    catch (Exception error) { cancelStart("Could not save recovery state."); }
+                    return;
+                }
                 launchService();
             });
         });
+    }
+    private void arm() throws Exception {
+        if (configuration.has("restoration")) recovery.arm(BLEBackgroundService.now());
+        ownership.arm();
+        // Update the started-service restart mode after durable arming, including initial bind preparation.
+        cordova.getContext().startService(new Intent(cordova.getContext(), BLEBackgroundService.class));
+        service.refreshExpiry();
     }
     private void launchService() {
         if (!visible || startCallback == null || destroyed) { cancelStart("Start monitoring while the app is visible."); return; }
@@ -175,7 +233,7 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
             if (!visible || startCallback == null || destroyed || service.startupError != null) { cancelStart(service.startupError == null ? "Service preparation was interrupted." : service.startupError); return; }
             try {
                 service.configure(configuration, BLEBackgroundPlugin.this);
-                ownership.arm(); record("armed", new JSONObject());
+                arm(); record("armed", new JSONObject());
                 CallbackContext callback = startCallback; startCallback = null; callback.success(status());
             } catch (Exception error) { cancelStart("Native configuration failed: " + error.getMessage()); }
         }
@@ -185,7 +243,9 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
     private void cancelStart(String error) {
         if (startCallback == null) return;
         CallbackContext callback = startCallback; startCallback = null;
-        ownership.armed = false; releaseService(); callback.error(error);
+        ownership.armed = false;
+        try { if (recovery != null) recovery.revoke(); } catch (Exception ignored) { record("recovery_clear_failed", new JSONObject()); }
+        releaseService(); callback.error(error);
     }
     private void releaseService() {
         if (bound) { cordova.getContext().unbindService(serviceConnection); bound = false; }
@@ -241,15 +301,18 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
         ownership.suspend(false, error -> { if (error != null) record("teardown_failed", BLEBackgroundProtocol.object("error", error)); });
         super.onResume(multitasking);
     }
-    @Override public void onReset() {
-        cancelStart("WebView reset.");
-        ownership.suspend(true, error -> { if (error == null) releaseService(); });
-        super.onReset();
+    private void detachWebView(boolean endingActivity) {
+        if (startCallback != null) cancelStart("WebView detached before arming.");
+        if (ownership.armed && recovery != null && recovery.active(BLEBackgroundService.now())) {
+            // A foreground WebView reload does not synthesize a native pause.
+            if (endingActivity || !visible) { visible = false; ownership.pause(); }
+            if (service != null) service.detach(this);
+            if (bound) { cordova.getContext().unbindService(serviceConnection); bound = false; }
+        } else ownership.suspend(true, error -> { if (error == null) releaseService(); });
     }
+    @Override public void onReset() { detachWebView(false); super.onReset(); }
     @Override public void onDestroy() {
-        destroyed = true; cancelStart("Plugin destroyed.");
-        ownership.suspend(true, error -> { if (error == null) releaseService(); });
-        super.onDestroy();
+        destroyed = true; detachWebView(true); super.onDestroy();
     }
     @Override public String appState() { return visible ? "foreground" : "background"; }
     @Override public void record(String name, JSONObject details) {

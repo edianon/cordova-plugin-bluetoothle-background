@@ -29,11 +29,11 @@ export interface Configuration {
         /** Default 8000; 100–30000. One POST per incident, no automatic retries. */
         timeoutMs?: number;
     };
-    /** Default 100; 10–1000. Event files exclude configuration/HTTP headers; opt-in iOS recovery stores them in Keychain. */
+    /** Default 100; 10–1000. Event files exclude configuration/HTTP headers; opt-in recovery stores them in platform-protected storage. */
     maxEvents?: number;
     /** Default 3; 1–10. Consecutive failures reset when notifications are enabled. */
     maxConnectionFailures?: number;
-    /** iOS only, opt-in device-only Keychain recovery. Must match setSession().
+    /** Opt-in native recovery: iOS device-only Keychain; Android encrypted install-local storage. Must match setSession().
      * expiresAt is the prepared credential expiry in Unix seconds. */
     restoration?: Session;
 }
@@ -41,7 +41,7 @@ export interface Configuration {
 export interface Session { accountId: string; expiresAt: number; }
 
 export interface UrionBPHistoryUpload {
-    /** The armed Core Bluetooth UUID. Native code reads the watch serial. */
+    /** The armed iOS peripheral UUID or Android Bluetooth address. Native code reads System ID for the serial. */
     deviceId: string;
     session: Session;
     url: string;
@@ -88,11 +88,11 @@ export interface Status {
     ownsBluetooth: boolean;
     monitoring: boolean;
     events: BackgroundEvent[];
-    /** iOS supports native recovery. Eligibility and actual relaunch remain OS/device dependent. */
+    /** Native recovery eligibility and actual relaunch remain OS/device dependent. Android Force stop requires user interaction. */
     restorationSupported: boolean;
     recoveryArmed?: boolean;
     restored?: boolean;
-    /** Configured iOS peripheral identifier; no credentials or request body. */
+    /** Configured peripheral identifier; no credentials or request body. */
     deviceId?: string;
 }
 
@@ -103,9 +103,9 @@ export function stop(): Promise<Status>;
 export function suspend(): Promise<Status>;
 export function getStatus(): Promise<Status>;
 export function clearEvents(): Promise<Status>;
-/** iOS only. Clear on logout/account invalidation. Does not arm monitoring. */
+/** Clear on logout/account invalidation on iOS and Android. Does not arm monitoring. */
 export function setSession(session?: Session): Promise<Status>;
-/** iOS only. Prepare authenticated BP history delivery for the armed Urion watch. */
+/** Prepare authenticated BP and optional PO history delivery for the armed Urion watch on iOS/Android. */
 export function setUrionBPHistory(options: UrionBPHistoryUpload): Promise<Status>;
 /** iOS only. Disconnect and release the shared manager before accessory setup.
  * Host must hold its BLE lease and call finishAccessorySetup() after success or cancellation. */

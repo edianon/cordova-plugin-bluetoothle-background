@@ -22,6 +22,14 @@ function run(command, args) {
 }
 try {
     run('javac', ['-Xlint:all', '-Werror', '-cp', json, '-d', directory,
-        ...['Protocol', 'Reporting', 'Ownership'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java']);
+        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Recovery'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.BackgroundTests']);
+    run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.RecoveryHistoryTests']);
+    const mockSources = Object.entries(require('../test/android/runtime-mocks.cjs')).map(([name, source]) => {
+        const file = path.join(directory, 'mocks', name);
+        fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, source); return file;
+    });
+    run('javac', ['-Xlint:all', '-Werror', '-cp', directory + path.delimiter + json, '-d', directory,
+        ...mockSources, 'src/android/BLEBackgroundService.java', 'src/android/BLEBackgroundRecoveryReceiver.java', 'test/android/ServiceRuntimeTests.java']);
+    run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.ServiceRuntimeTests']);
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }

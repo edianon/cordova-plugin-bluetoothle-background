@@ -1,3 +1,59 @@
+# 0.4.0 Android recovery and native BP/PO history — 2026-11-17
+
+**Implementation and mocked/compile validation only. No physical Android recovery result is claimed.** Historical iOS/Android records below remain historical. Package version is 0.4.0, unpublished. The release notes and version metadata are aligned for the local release commit; no app installation/launch, real SOS, live HTTP upload, push or publication occurred in this update. All request tests use synthetic credentials and controlled HTTP doubles.
+
+The plugin Node suite (12 tests), TypeScript definitions, Android suite (290 assertions), iOS native suite (542 assertions) and `npm pack --dry-run --json` were rerun successfully for 0.4.0 release preparation. `package.json`, `package-lock.json` and `plugin.xml` agree at 0.4.0; all Android source/resource files are included in the package dry run. Host integration/build results below were obtained during implementation and were not rerun for this metadata/documentation update.
+
+| Check | Result |
+| --- | --- |
+| `npm run test:android` | **290 assertions passed**: 157 existing/extended protocol, ownership and mocked HTTP checks; 88 recovery/history policy/parser/upload checks; 45 checks running the production Android service and boot receiver against mocked Android/BLE/storage/HTTP boundaries. |
+| Android runtime harness | Compiles unchanged production `BLEBackgroundService`, `BLEBackgroundRecoveryReceiver`, protocol, history and recovery policy; substitutes Android effects and the Keystore adapter. No Android framework runtime, real radio, Keystore provider, OS process restart or actual reboot is exercised. |
+| Plugin Node / public API | **12 Node tests**, plugin TypeScript definitions and bridge routing pass. The existing JS entry points now document Android session/history support; iOS accessory setup remains iOS-only. |
+| iOS native regression | **542 checks passed**: 220 protocol/incident, 31 HTTP, 13 recovery policy, 278 restoration/ownership/history. No iOS native source changed. |
+| Host Node lifecycle/setup/auth | **43 tests passed**, including the original 24 page-lifecycle cases plus Android session/history configuration, immediate disable, cold teardown, account/settings ownership, expired credentials and authentication-boundary revocation. |
+| Focused Angular regressions | **116 tests passed** in headless Chrome, using a temporary focused spec configuration and synthetic/mocked effects. The temporary configuration selects the existing SOS, dashboard, Emergency, preference and lease specs. |
+| Host types / web | App TypeScript, focused SOS spec TypeScript, plugin types and production Angular web build pass. During the implementation check, the broad spec type check reported six constructor arguments supplied where seven were required at `src/app/pages/device-settings2/device-settings2.page.spec.ts:28`. Host checks were not rerun for this version update. |
+| Android host build | Debug and unsigned minified release APKs pass with min SDK 26 and compile/target SDK 36, after building/syncing the updated web bundle. Nothing installed or launched. Existing Android/Angular dependency/deprecation warnings remain. |
+| Generated integration | All **nine Java source copies** exactly match the plugin; generated parent Java exactly matches the unchanged installed BluetoothLE 6.7.4 source. Registration helper remains unchanged. |
+| Release manifest / R8 | Inspected the compiled release APK manifest: non-exported connectedDevice service, `stopWithTask=false`, non-exported/non-direct-boot receiver with BOOT_COMPLETED, required boot/FGS/Bluetooth permissions. R8 retains the manifest service and receiver class names. |
+
+The new native checks cover saved enabled state across recreated policy/service instances; null-intent restart and new GATT discovery/subscription; post-unlock boot and denied background start; disabled/expired/mismatched account scopes; logout and credential replacement; durable claims/ACK attempts and retransmission suppression after restart; failed persistence/deletion and failed GATT close; teardown retry; System ID serial discovery; BP page order, cutoff, repeated-page and ten-page bounds; PO Manila-day window, response interval, zero slots, changed equal-timestamp values and wrong-day rejection; phone-zone conversion; response-type isolation, late responses and per-connection failure blocking; shared ATT serialization and SOS priority; oldest-first/batch uploads, all-2xx duplicate/error JSON acceptance, success-only cursor persistence, failure cleanup and account/watch/type cursor isolation. Cancellation/expiry checks gate native side effects without waiting for Angular.
+
+Local evidence:
+
+- `/private/tmp/urion-android-recovery-native-tests.log`
+- `/private/tmp/urion-android-recovery-plugin-node.log`
+- `/private/tmp/urion-android-recovery-host-tests.log`
+- `/private/tmp/urion-android-recovery-angular-tests.log`
+- `/private/tmp/urion-android-recovery-web-build.log`
+- `/private/tmp/urion-android-recovery-sync.log`
+- `/private/tmp/urion-android-recovery-build.log`
+- `/private/tmp/urion-android-recovery-release-manifest.txt`
+
+Built artifacts are under the host's `android/app/build/outputs/apk/debug/app-debug.apk` and `android/app/build/outputs/apk/release/app-release-unsigned.apk`. The release artifact is unsigned. Automated test success is not evidence of real API acceptance or OS/OEM relaunch.
+
+## Pending user-operated Android matrix
+
+| Condition | Supported implementation / physical observation still needed |
+| --- | --- |
+| Screen lock / long idle / Doze | Existing connectedDevice service and bounded native work; verify actual reception, ACK, network timing and BP/PO after prolonged idle. |
+| OS memory reclamation / crash | OS-requested sticky restart restores encrypted eligible state and opens a fresh GATT connection; verify actual new PID, subscription, ACK/report and history without opening the WebView. Do not use Force stop as a substitute for process death. |
+| Remove from Recents | `stopWithTask=false`; enabled WebView destruction does not deliberately disarm native processing. Verify each target OEM's behavior separately from OS process death. |
+| Reboot before first unlock | No recovery is attempted from direct boot and credentials remain in credential-protected storage. Verify no request/reception claim before unlock. |
+| Reboot after first unlock | BOOT_COMPLETED can start the foreground service with still-enabled, valid account credentials; verify notification, address/connectability, native subscription and uploads without manually opening the app. Restricted battery/OEM policy may block delivery/start. |
+| Settings Force stop | **No bypass or recovery promise.** The stopped package needs user interaction before reactivation. Verify that no automatic recovery is claimed while stopped. |
+| Android 13+ Active apps → Stop | Distinct user action removes the whole app without callbacks. No plugin alarm/job/scan is installed to immediately resurrect it; later eligibility/reboot behavior is OS-dependent and must be tested separately. |
+| Disabled preference / logout / account change / expiry | Native recovery revoked before teardown, even when close fails. Verify no old-account requests or revival after reboot and no automatic enabling of a saved false preference. |
+| Bluetooth/notification permission / adapter state | Verify connect permission gating, denial/revocation, Bluetooth off/on and the foreground notification/Active apps entry. No battery exemption or background start permission is fabricated. |
+| Watch identity / advertising / bonding | FEE7 and manufacturer-data identity are documented/observed; over-air address stability and bonding across phone/watch reboot remain unverified. No companion presence association is assumed. Verify saved-address reconnection on actual firmware. |
+| SOS incidents | User verifies real reception, ACK, authenticated report, immediate duplicate suppression and a later separate alert after silence/relaunch. ACK and HTTP success are independent; a durable claim can lose delivery if death precedes POST. |
+| Native BP / PO | Verify native System ID, real page/day responses, time-zone conversion, oldest/batch behavior and per-account/watch cursor progression against the intended API. Failed readings are re-read later, not persisted as a queue. |
+| Foreground return / page navigation / settings | Verify BP/PO spot measurements, foreground scans, cached page switches and settings ownership after native suspend; a failed close must keep foreground BLE blocked until retry succeeds. |
+
+Mechanism rationale and current official Android references are in [README.md](README.md#android-mechanism-choice-and-limits). No CompanionDeviceManager/CompanionDeviceService association, presence observation, PendingIntent scan, exact alarm, native token refresh or guaranteed emergency delivery is implemented or claimed.
+
+---
+
 # 0.3.0 iOS recovery — 2026-10-28
 
 User subsequently confirmed **dashboard scan results and BP-watch detection/connection with SOS still OFF** on the foreground-cleanup correction below. Scanning no longer depends on enabling SOS. Actual measurements and SOS regression after that cleanup change remain separate checks; unapproved other devices still require ASK authorization.

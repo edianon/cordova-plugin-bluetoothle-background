@@ -18,6 +18,11 @@ public final class BLEBackgroundOwnership {
     private final List<BLEBackgroundProtocol.Done> retirementWaiters = new ArrayList<>();
     private final List<BLEBackgroundProtocol.Done> suspensionWaiters = new ArrayList<>();
     public BLEBackgroundOwnership(Host host) { this.host = host; }
+    public void adoptRecovered(boolean enabled, boolean owns) {
+        armed = enabled; ownsBluetooth = owns;
+        // A newly constructed parent has never opened a GATT client or started scanning.
+        parentRetired = true;
+    }
     public void arm() { armed = true; }
     private void retire(BLEBackgroundProtocol.Done done) {
         retirementWaiters.add(done);

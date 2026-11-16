@@ -170,6 +170,13 @@ public final class BackgroundTests {
         check(host.connects == 0 && host.stop.size() == 1 && !owner.armed, "Disarm stops native monitor even when parent retirement fails");
         host.stop.get(0).complete(null);
         check(owner.ownsBluetooth && results.get(results.size() - 1) != null, "Parent retirement failure cannot release foreground gate");
+        host = new OwnerHost(); owner = new BLEBackgroundOwnership(host);
+        owner.adoptRecovered(true, true); owner.suspend(false, results::add);
+        check(host.retire.isEmpty() && host.stop.size() == 1, "Cold recovered ownership releases native GATT without uninitialized parent actions");
+        host.stop.get(0).complete("close failed");
+        check(owner.ownsBluetooth && owner.armed, "Cold foreground teardown failure retains the recovered ownership gate");
+        owner.suspend(false, results::add); host.stop.get(1).complete(null);
+        check(!owner.ownsBluetooth && owner.armed, "Recovered foreground release permits measurements while retaining saved intent");
     }
     private static final class MockConnection extends HttpURLConnection {
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
