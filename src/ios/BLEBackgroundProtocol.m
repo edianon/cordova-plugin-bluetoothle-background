@@ -153,9 +153,15 @@ static BOOL booleanOption(id value) { return !value || CFGetTypeID((__bridge CFT
 
 - (void)pumpWrites {
     if (self.writing || self.writeQueue.count == 0) return;
-    self.writing = YES;
     NSDictionary *job = self.writeQueue.firstObject;
-    self.recordEvent(@"acknowledgement_started", job[@"details"]);
+    BOOL (^shouldWrite)(void) = job[@"shouldWrite"];
+    if (shouldWrite && !shouldWrite()) {
+        [self.writeQueue removeObjectAtIndex:0];
+        [self pumpWrites];
+        return;
+    }
+    self.writing = YES;
+    if (job[@"details"]) self.recordEvent(@"acknowledgement_started", job[@"details"]);
     __block BOOL completed = NO;
     self.writePacket(job[@"packet"], [job[@"timeout"] unsignedIntegerValue], ^(NSError *error) {
         if (completed) return;
@@ -166,6 +172,13 @@ static BOOL booleanOption(id value) { return !value || CFGetTypeID((__bridge CFT
         self.writing = NO;
         [self pumpWrites];
     });
+}
+
+- (void)enqueueCommand:(NSData *)packet timeoutMs:(NSUInteger)timeoutMs
+    shouldWrite:(BOOL (^)(void))shouldWrite completion:(void (^)(NSError *))completion {
+    [self.writeQueue addObject:@{@"packet":packet, @"timeout":@(timeoutMs),
+        @"shouldWrite":[shouldWrite copy], @"completion":[completion copy]}];
+    [self pumpWrites];
 }
 
 - (void)receiveData:(NSData *)data atTime:(NSTimeInterval)time context:(NSDictionary *)context {
@@ -246,7 +259,9 @@ static BOOL booleanOption(id value) { return !value || CFGetTypeID((__bridge CFT
                 };
                 NSDictionary *job = @{@"packet":ackPacket, @"timeout":ack[@"timeoutMs"] ?: @3000, @"details":writeDetails, @"completion":[completion copy]};
                 self.recordEvent(@"acknowledgement_queued", writeDetails);
-                [self.writeQueue addObject:job];
+                NSUInteger index = self.writing ? 1 : 0;
+                while (index < self.writeQueue.count && self.writeQueue[index][@"details"]) index++;
+                [self.writeQueue insertObject:job atIndex:index];
                 [self pumpWrites];
             }
             if (fresh) {
@@ -261,6 +276,7 @@ static BOOL booleanOption(id value) { return !value || CFGetTypeID((__bridge CFT
             }
             break;
         }
+        if (self.receiveValidatedPacket) self.receiveValidatedPacket(packet);
     }
 }
 @end

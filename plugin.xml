@@ -32,6 +32,11 @@
   <platform name="ios">
     <header-file src="src/ios/BLEBackgroundProtocol.h" />
     <source-file src="src/ios/BLEBackgroundProtocol.m" />
+    <header-file src="src/ios/BLEBackgroundHistory.h" />
+    <header-file src="src/ios/BLEBackgroundBPHistory.h" />
+    <source-file src="src/ios/BLEBackgroundBPHistory.m" />
+    <header-file src="src/ios/BLEBackgroundPOHistory.h" />
+    <source-file src="src/ios/BLEBackgroundPOHistory.m" />
     <header-file src="src/ios/BLEBackgroundReporting.h" />
     <source-file src="src/ios/BLEBackgroundReporting.m" />
     <header-file src="src/ios/BLEBackgroundPlugin.h" />

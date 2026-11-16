@@ -1,4 +1,6 @@
 #import "BLEBackgroundPlugin.h"
+#import "BLEBackgroundBPHistory.h"
+#import "BLEBackgroundPOHistory.h"
 #import "BLEBackgroundStore.h"
 
 static NSUInteger checks;
@@ -20,6 +22,7 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) BOOL fail;
 @end
 @implementation MemoryStore
+- (NSDictionary *)load:(NSError **)error { return self.state; }
 - (BOOL)save:(NSDictionary *)state error:(NSError **)error { if (self.fail) return NO; self.state = [NSJSONSerialization JSONObjectWithData:[NSJSONSerialization dataWithJSONObject:state options:0 error:nil] options:0 error:nil]; return YES; }
 - (BOOL)invalidate:(NSError **)error { self.state = nil; return YES; }
 @end
@@ -44,6 +47,7 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) NSUInteger characteristicDiscoveries;
 @property(nonatomic) NSUInteger subscriptions;
 @property(nonatomic) NSMutableArray *writes;
+@property(nonatomic) FakeCharacteristic *lastRead;
 @end
 @implementation FakePeripheral
 - (void)discoverServices:(NSArray *)services { self.discoveries++; }
@@ -51,6 +55,7 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 - (void)setNotifyValue:(BOOL)value forCharacteristic:(FakeCharacteristic *)characteristic { self.subscriptions++; }
 - (NSUInteger)maximumWriteValueLengthForType:(CBCharacteristicWriteType)type { return 512; }
 - (void)writeValue:(NSData *)value forCharacteristic:(CBCharacteristic *)characteristic type:(CBCharacteristicWriteType)type { [self.writes addObject:value]; }
+- (void)readValueForCharacteristic:(FakeCharacteristic *)characteristic { self.lastRead = characteristic; }
 @end
 @interface FakeCentral : NSObject
 @property(nonatomic) id delegate;
@@ -75,6 +80,10 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) NSMutableArray *testEvents;
 @property(nonatomic) NSMutableArray *posts;
 @property(nonatomic) BOOL httpFailure;
+@property(nonatomic) NSMutableArray *historyPosts;
+@property(nonatomic) NSMutableArray<NSNumber *> *historyStatuses;
+@property(nonatomic, copy) void (^historyReply)(NSError *, NSInteger);
+@property(nonatomic) BOOL deferHistoryReply;
 @property(nonatomic) FakeCentral *recreatedManager;
 @property(nonatomic) NSUInteger managerCreations;
 @property(nonatomic, copy) void (^settledState)(void);
@@ -87,6 +96,7 @@ static TestPlugin *launchPlugin;
 + (instancetype)sharedPlugin { return launchPlugin; }
 - (void)prepare:(NSDictionary *)saved store:(MemoryStore *)store central:(FakeCentral *)central {
     self.testEvents = [NSMutableArray array]; self.posts = [NSMutableArray array];
+    self.historyPosts = [NSMutableArray array]; self.historyStatuses = [NSMutableArray array];
     [self setValue:store forKey:@"bgStore"];
     [self setValue:saved.mutableCopy forKey:@"bgSaved"];
     [self setValue:[NSMutableSet set] forKey:@"bgDisconnecting"];
@@ -113,6 +123,14 @@ static TestPlugin *launchPlugin;
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details { [self.testEvents addObject:@{@"event":event, @"details":details}]; }
 - (void)bgAfterManagerStateSettles:(void (^)(void))completion { self.settledState = completion; }
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion {
+    if (reporting[@"body"][@"readings"]) {
+        [self.historyPosts addObject:reporting];
+        if (self.deferHistoryReply) { self.historyReply = completion; return; }
+        NSInteger status = self.historyStatuses.count ? self.historyStatuses.firstObject.integerValue : 200;
+        if (self.historyStatuses.count) [self.historyStatuses removeObjectAtIndex:0];
+        completion(nil, status);
+        return;
+    }
     [self.posts addObject:incident];
     completion(self.httpFailure ? [NSError errorWithDomain:@"MockHTTP" code:503 userInfo:nil] : nil, self.httpFailure ? 503 : 200);
 }
@@ -140,6 +158,329 @@ static void restore(TestPlugin *plugin, FakeCentral *central, FakePeripheral *pe
 static void receive(TestPlugin *plugin, FakePeripheral *device) {
     [plugin peripheral:(id)device didUpdateValueForCharacteristic:((FakeService *)device.services[0]).characteristics[0] error:nil];
 }
+
+static NSData *bpPacket(uint8_t command, uint32_t timestamp, uint8_t systolic) {
+    uint8_t bytes[16] = {command, timestamp & 0xff, (timestamp >> 8) & 0xff, (timestamp >> 16) & 0xff, timestamp >> 24,
+        systolic ? 75 : 0, systolic, systolic ? 81 : 0};
+    for (NSUInteger i = 0; i < 15; i++) bytes[15] += bytes[i];
+    return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
+
+static NSDictionary *historyState(void) {
+    NSMutableDictionary *state = savedState().mutableCopy;
+    NSMutableDictionary *configuration = [state[@"configuration"] mutableCopy];
+    configuration[@"packetLength"] = @16;
+    state[@"configuration"] = configuration;
+    state[@"urionBPHistory"] = @{@"deviceId":configuration[@"deviceId"], @"session":state[@"session"],
+        @"url":@"https://example.invalid/reading", @"headers":@{@"X-Auth-Token":@"mock-token"},
+        @"device":@"bp-device", @"readingType":@"bp-reading", @"source":@"app-source"};
+    return state;
+}
+
+static void notifyHistory(TestPlugin *plugin, FakePeripheral *device, NSData *data) {
+    FakeCharacteristic *notify = ((FakeService *)device.services[0]).characteristics[0];
+    notify.value = data;
+    receive(plugin, device);
+}
+
+static void testHistoryPackets(void) {
+    BLEBackgroundBPHistory *history = [[BLEBackgroundBPHistory alloc] initWithSerial:@"bpw123" afterTimestamp:1];
+    NSData *request = [history beginPage];
+    const uint8_t *bytes = request.bytes;
+    check(request.length == 16 && bytes[0] == 0x14 && bytes[5] == 0 && bytes[6] == 50 && bytes[15] == 0x46,
+        @"history requests 50 records with computed sum8");
+    for (uint32_t timestamp = 52; timestamp >= 3; timestamp--) [history receivePacket:bpPacket(0x14, timestamp, 115)];
+    check(history.result == BLEHistoryNextPage, @"a full page continues even without a sentinel");
+    request = [history beginPage]; bytes = request.bytes;
+    check(bytes[1] == 3 && bytes[5] == 1 && bytes[15] == 0x4a, @"next request uses the oldest timestamp and backward direction");
+    for (uint32_t timestamp = 3; timestamp >= 1; timestamp--) [history receivePacket:bpPacket(0x14, timestamp, 115)];
+    check(history.result == BLEHistoryReceiving, @"drain the page when reaching the saved timestamp");
+    [history receivePacket:bpPacket(0x14, UINT32_MAX, 0)];
+    NSArray *readings = [history readingsWithMetadata:historyState()[@"urionBPHistory"] phoneTimeZone:NSTimeZone.localTimeZone];
+    check(readings.count == 51 && [readings.firstObject[@"timestamp"] isEqual:@2] &&
+        [readings.lastObject[@"timestamp"] isEqual:@52], @"inclusive overlap is deduplicated and the cutoff is exclusive");
+    history = [[BLEBackgroundBPHistory alloc] initWithSerial:@"bpw123" afterTimestamp:0];
+    [history beginPage]; [history receivePacket:bpPacket(0x94, 0, 0)];
+    check(history.result == BLEHistoryFailed, @"protocol error ends the read");
+}
+
+static void testHistoryTimeZones(void) {
+    NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
+    // Expected upload dates match the foreground parser in each phone time zone.
+    NSArray<NSArray<NSString *> *> *cases = @[
+        @[@"Asia/Manila", @"2026-01-15T01:00:00Z", @"2026-01-15T01:00:00.000Z"],
+        @[@"America/Los_Angeles", @"2026-01-15T01:00:00Z", @"2026-01-15T17:00:00.000Z"],
+        @[@"America/Los_Angeles", @"2026-07-15T01:00:00Z", @"2026-07-15T16:00:00.000Z"],
+        @[@"America/Los_Angeles", @"2026-03-07T18:30:00Z", @"2026-03-08T10:30:00.000Z"],
+        @[@"America/Los_Angeles", @"2026-10-31T17:30:00Z", @"2026-11-01T08:30:00.000Z"]
+    ];
+    for (NSArray<NSString *> *example in cases) {
+        NSTimeZone *phoneTimeZone = [NSTimeZone timeZoneWithName:example[0]];
+        uint32_t timestamp = (uint32_t)[formatter dateFromString:example[1]].timeIntervalSince1970;
+        BLEBackgroundBPHistory *history = [[BLEBackgroundBPHistory alloc] initWithSerial:@"bpw123" afterTimestamp:0];
+        [history beginPage];
+        [history receivePacket:bpPacket(0x14, timestamp, 115)];
+        [history receivePacket:bpPacket(0x14, UINT32_MAX, 0)];
+        NSDictionary *reading = [history readingsWithMetadata:historyState()[@"urionBPHistory"] phoneTimeZone:phoneTimeZone].firstObject;
+        check([reading[@"payload"][@"date"] isEqual:example[2]] && [reading[@"payload"][@"timezone"] isEqual:example[0]],
+            [NSString stringWithFormat:@"upload date matches the foreground for %@ at %@", example[0], example[1]]);
+        check([reading[@"timestamp"] isEqual:@(timestamp)], @"time zone correction preserves the raw timestamp for upload tracking");
+    }
+}
+
+static void testBackgroundHistory(void) {
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    NSString *serial = @"bpwcbbf612f15f3";
+    for (NSString *mode in @[@"success", @"probeFailure", @"batchFailure", @"sameSecond", @"accountMismatch", @"handoff"]) {
+        NSMutableDictionary *state = historyState().mutableCopy;
+        if ([mode isEqual:@"accountMismatch"]) {
+            NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+            options[@"session"] = @{@"accountId":@"another-patient", @"expiresAt":@4000000000};
+            state[@"urionBPHistory"] = options;
+        }
+        MemoryStore *cursor = [MemoryStore new];
+        cursor.state = @{@"accountId":@"synthetic-patient", @"timestamps":@{serial:@99}};
+        TestPlugin *plugin = [TestPlugin new];
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(YES);
+        FakeCharacteristic *systemID = [FakeCharacteristic new];
+        systemID.UUID = [CBUUID UUIDWithString:@"2A23"]; systemID.properties = CBCharacteristicPropertyRead;
+        uint8_t systemIDBytes[] = {0xf3, 0x15, 0x2f, 0, 0, 0x61, 0xbf, 0xcb};
+        systemID.value = [NSData dataWithBytes:systemIDBytes length:sizeof(systemIDBytes)];
+        FakeService *information = [FakeService new]; information.UUID = [CBUUID UUIDWithString:@"180A"];
+        information.characteristics = @[];
+        [plugin prepare:state store:[MemoryStore new] central:manager];
+        [plugin setValue:cursor forKey:@"bgHistoryStore"];
+        restore(plugin, manager, device);
+        if ([mode isEqual:@"accountMismatch"]) {
+            check(device.discoveries == 0 && !device.lastRead && !device.writes.count, @"history cannot start under another account");
+            continue;
+        }
+        check(device.discoveries == 1 && !device.writes.count, @"restoration discovers System ID before requesting history");
+        device.services = [device.services arrayByAddingObject:information];
+        [plugin peripheral:(id)device didDiscoverServices:nil];
+        check(device.characteristicDiscoveries == 1, @"discover System ID characteristic on the native connection");
+        information.characteristics = @[systemID];
+        [plugin peripheral:(id)device didDiscoverCharacteristicsForService:(id)information error:nil];
+        check(device.lastRead == systemID, @"read System ID without any advertisement");
+        [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+        check(device.writes.count == 1 && ((const uint8_t *)[device.writes[0] bytes])[0] == 0x14, @"read System ID unlocks history query");
+        if ([mode isEqual:@"probeFailure"]) [plugin.historyStatuses addObject:@503];
+        if ([mode isEqual:@"batchFailure"] || [mode isEqual:@"sameSecond"]) [plugin.historyStatuses addObjectsFromArray:@[@204, @503]];
+        if ([mode isEqual:@"handoff"]) plugin.deferHistoryReply = YES;
+        NSData *record = bpPacket(0x14, 102, 115);
+        NSMutableData *tail = [[record subdataWithRange:NSMakeRange(8, 8)] mutableCopy];
+        [tail appendData:bpPacket(0x14, [mode isEqual:@"sameSecond"] ? 102 : 101, 120)];
+        [tail appendData:bpPacket(0x14, 99, 130)];
+        [tail appendData:bpPacket(0x14, UINT32_MAX, 0)];
+        notifyHistory(plugin, device, bpPacket(0x42, 0, 0));
+        notifyHistory(plugin, device, [record subdataWithRange:NSMakeRange(0, 8)]);
+        notifyHistory(plugin, device, tail);
+        check(device.writes.count == 1 && plugin.posts.count == 1 && plugin.historyPosts.count == 0,
+            @"history does not consume SOS and the ACK waits for the pending GATT write");
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:((FakeService *)device.services[0]).characteristics[1] error:nil];
+        check(device.writes.count == 2 && ((const uint8_t *)[device.writes[1] bytes])[0] == 0x42, @"queued SOS ACK runs after the history command write");
+        NSDictionary *probe = [plugin.historyPosts.firstObject[@"body"][@"readings"] firstObject];
+        check([probe[@"serial"] isEqual:serial] && [probe[@"manual"] isEqual:@"false"] &&
+            [probe[@"timezone"] isEqual:NSTimeZone.localTimeZone.name] && [probe[@"readingValue"][@"pulseRate"] isEqual:@81],
+            @"native payload uses the watch serial, current time zone and API field names");
+        if ([mode isEqual:@"handoff"]) {
+            [plugin bgEnterForeground];
+            plugin.historyReply(nil, 200);
+            plugin.historyReply = nil;
+        }
+        BOOL onePost = [mode isEqual:@"probeFailure"] || [mode isEqual:@"handoff"];
+        check(plugin.historyPosts.count == (onePost ? 1 : 2), @"only a successful and current probe allows the batch");
+        NSInteger expectedCursor = [mode isEqual:@"success"] ? 102 : [mode isEqual:@"batchFailure"] ? 101 : 99;
+        check([cursor.state[@"timestamps"][serial] integerValue] == expectedCursor, @"persist only the latest safely completed upload timestamp");
+        if ([mode isEqual:@"success"]) {
+            NSArray *remaining = plugin.historyPosts[1][@"body"][@"readings"];
+            check([probe[@"value"] isEqual:@[@120,@75,@81]] && remaining.count == 1 &&
+                [probe[@"date"] hasSuffix:@"Z"] && [remaining[0][@"date"] hasSuffix:@"Z"] &&
+                [probe[@"date"] compare:remaining[0][@"date"]] == NSOrderedAscending,
+                @"oldest reading is probed first and remaining readings are batched in UTC");
+            notifyHistory(plugin, device, bpPacket(0x73, 2, 0));
+            check(device.writes.count == 2, @"new BP notification queues history behind the active SOS ACK");
+            [plugin peripheral:(id)device didWriteValueForCharacteristic:((FakeService *)device.services[0]).characteristics[1] error:nil];
+            check(device.writes.count == 3 && ((const uint8_t *)[device.writes[2] bytes])[0] == 0x14, @"new BP notification refreshes on the same connection");
+        }
+    }
+}
+
+static NSData *poPacket(uint8_t sequence, uint32_t sourceDay) {
+    uint8_t bytes[16] = {0x2d, sequence};
+    if (sequence == 0) { bytes[2] = 4; bytes[3] = 60; }
+    if (sequence == 1) {
+        for (NSUInteger i = 0; i < 4; i++) bytes[2 + i] = (uint8_t)(sourceDay >> (8 * i));
+        bytes[6] = 95; bytes[7] = 96; bytes[8] = 97;
+    }
+    if (sequence == 2) bytes[2] = 98;
+    if (sequence == 3) { bytes[3] = 99; bytes[4] = 100; }
+    for (NSUInteger i = 0; i < 15; i++) bytes[15] += bytes[i];
+    return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
+
+static void testPOHistoryPackets(void) {
+    NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
+    NSDate *now = [formatter dateFromString:@"2026-10-18T10:00:00Z"];
+    uint32_t midnight = (uint32_t)[formatter dateFromString:@"2026-10-17T16:00:00Z"].timeIntervalSince1970;
+    BLEBackgroundPOHistory *history = [[BLEBackgroundPOHistory alloc] initWithSerial:@"bpw123" lastUploadedTimestamp:0 spo2:0 now:now];
+    for (NSUInteger day = 0; day < 30; day++) {
+        uint32_t anchor = midnight - (uint32_t)(29 - day) * 86400 + 43200;
+        check([[history beginPage] isEqualToData:bpPacket(0x2d, anchor, 0)], @"PO requests each Manila date at noon with sum8");
+        [history receivePacket:poPacket(0xff, 0)];
+        check(history.result == (day == 29 ? BLEHistoryComplete : BLEHistoryNextPage), @"no-data replies advance the bounded PO lookback");
+    }
+
+    history = [[BLEBackgroundPOHistory alloc] initWithSerial:@"bpw123" lastUploadedTimestamp:midnight + 3600 spo2:96 now:now];
+    check([[history beginPage] isEqualToData:bpPacket(0x2d, midnight + 43200, 0)], @"resume from the Manila day of the PO cutoff");
+    [history receivePacket:bpPacket(0x94, 0, 0)];
+    [history receivePacket:poPacket(0, 0)];
+    [history receivePacket:poPacket(1, midnight + 43200)];
+    [history receivePacket:poPacket(3, 0)];
+    [history receivePacket:poPacket(3, 0)];
+    check(history.result == BLEHistoryReceiving, @"duplicate PO packets cannot complete a series with a missing packet");
+    [history receivePacket:poPacket(2, 0)];
+    NSArray *readings = [history readingsWithMetadata:historyState()[@"urionBPHistory"] phoneTimeZone:[NSTimeZone timeZoneWithName:@"America/Los_Angeles"]];
+    NSDictionary *payload = readings.firstObject[@"payload"];
+    check(history.result == BLEHistoryComplete && readings.count == 3 && [payload[@"date"] isEqual:@"2026-10-18T09:00:00.000Z"] &&
+        [payload[@"timezone"] isEqual:@"America/Los_Angeles"] && [readings.firstObject[@"timestamp"] isEqual:@(midnight + 2 * 3600)],
+        @"skip zero, padding and cutoff samples, and convert the watch clock only for upload");
+    check([payload[@"readingValue"] isEqual:@{@"spo2":@97, @"pulseRate":@0}] && [payload[@"value"] isEqual:@[@97, @0]] &&
+        [readings[1][@"timestamp"] isEqual:@(midnight + 9 * 3600)] && [readings.lastObject[@"timestamp"] isEqual:@(midnight + 23 * 3600)],
+        @"PO samples are ordered by slot and match the upload contract");
+
+#if DEBUG
+    history = [[BLEBackgroundPOHistory alloc] initWithSerial:@"bpw123" lastUploadedTimestamp:midnight + 23 * 3600 spo2:99 now:now];
+    [history beginPage];
+    for (uint8_t sequence = 0; sequence < 4; sequence++) [history receivePacket:poPacket(sequence, midnight)];
+    NSTimeZone *phoneTimeZone = [NSTimeZone timeZoneWithName:@"Asia/Manila"];
+    NSDictionary *metadata = historyState()[@"urionBPHistory"];
+    NSDictionary *latest = [history latestReadingWithMetadata:metadata phoneTimeZone:phoneTimeZone];
+    check([history readingsWithMetadata:metadata phoneTimeZone:phoneTimeZone].count == 0 &&
+        [latest[@"date"] isEqual:@"2026-10-18T15:00:00.000Z"] && [latest[@"readingValue"][@"spo2"] isEqual:@99],
+        @"the latest returned sample remains available for Debug logging at the upload cutoff");
+#endif
+
+    for (NSData *badPacket in @[bpPacket(0xad, 0, 0), poPacket(1, midnight - 86400)]) {
+        history = [[BLEBackgroundPOHistory alloc] initWithSerial:@"bpw123" lastUploadedTimestamp:midnight spo2:95 now:now];
+        [history beginPage];
+        [history receivePacket:poPacket(0, 0)];
+        [history receivePacket:badPacket];
+        check(history.result == BLEHistoryFailed, @"reject a PO command error or data from another day");
+    }
+}
+
+static void testBackgroundPOHistory(void) {
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    NSString *serial = @"bpwcbbf612f15f3";
+    uint32_t midnight = (uint32_t)[BLEWatchHistoryCalendar() startOfDayForDate:NSDate.date].timeIntervalSince1970;
+    for (NSArray *statuses in @[@[@200, @204], @[@503], @[@204, @503]]) {
+        NSMutableDictionary *state = historyState().mutableCopy;
+        NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+        options[@"poReadingType"] = @"po-reading";
+        state[@"urionBPHistory"] = options;
+        MemoryStore *bpCursor = [MemoryStore new];
+        bpCursor.state = @{@"accountId":@"synthetic-patient", @"timestamps":@{serial:@(UINT32_MAX)}};
+        MemoryStore *poCursor = [MemoryStore new];
+        poCursor.state = @{@"accounts":@{@"synthetic-patient":@{serial:@{@"timestamp":@(midnight), @"spo2":@95}, @"bpwother":@7},
+            @"other-patient":@{serial:@(UINT32_MAX)}}};
+        TestPlugin *plugin = [TestPlugin new];
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(YES);
+        FakeCharacteristic *systemID = [FakeCharacteristic new];
+        systemID.UUID = [CBUUID UUIDWithString:@"2A23"]; systemID.properties = CBCharacteristicPropertyRead;
+        uint8_t systemIDBytes[] = {0xf3, 0x15, 0x2f, 0, 0, 0x61, 0xbf, 0xcb};
+        systemID.value = [NSData dataWithBytes:systemIDBytes length:sizeof(systemIDBytes)];
+        FakeService *information = [FakeService new]; information.UUID = [CBUUID UUIDWithString:@"180A"];
+        information.characteristics = @[systemID];
+        device.services = [device.services arrayByAddingObject:information];
+        [plugin prepare:state store:[MemoryStore new] central:manager];
+        [plugin setValue:bpCursor forKey:@"bgHistoryStore"];
+        [plugin setValue:poCursor forKey:@"bgPOHistoryStore"];
+        [plugin.historyStatuses addObjectsFromArray:statuses];
+        restore(plugin, manager, device);
+        check(device.lastRead == systemID && device.writes.count == 0, @"both histories use the existing native identity lookup");
+        [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+        FakeCharacteristic *write = ((FakeService *)device.services[0]).characteristics[1];
+        notifyHistory(plugin, device, poPacket(0xff, 0));
+        notifyHistory(plugin, device, bpPacket(0x14, UINT32_MAX, 0));
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(device.writes.count == 2 && [device.writes.lastObject isEqualToData:bpPacket(0x2d, midnight + 43200, 0)],
+            @"BP completes first and the armed session reads PO from its independent cutoff");
+
+        notifyHistory(plugin, device, bpPacket(0x94, 0, 0));
+        notifyHistory(plugin, device, bpPacket(0x42, 0, 0));
+        for (uint8_t sequence = 0; sequence < 4; sequence++) notifyHistory(plugin, device, poPacket(sequence, midnight));
+        check(plugin.posts.count == 1 && device.writes.count == 2 && plugin.historyPosts.count == 0,
+            @"PO ignores BP replies and does not consume SOS or bypass its pending write callback");
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        check(device.writes.count == 3 && [device.writes.lastObject isEqualToData:bpPacket(0x42, 0, 0)], @"SOS ACK uses the shared write queue during PO");
+        NSDictionary *probe = [plugin.historyPosts.firstObject[@"body"][@"readings"] firstObject];
+        check([probe[@"serial"] isEqual:serial] && [probe[@"readingType"] isEqual:@"po-reading"] &&
+            [probe[@"device"] isEqual:options[@"device"]] && [probe[@"source"] isEqual:options[@"source"]] &&
+            [probe[@"manual"] isEqual:@"false"] && [probe[@"value"] isEqual:@[@96, @0]], @"PO uploads the oldest eligible sample first");
+        check(plugin.historyPosts.count == statuses.count, @"PO only sends the batch after a successful probe");
+        if (statuses.count == 2) {
+            NSArray *batch = plugin.historyPosts.lastObject[@"body"][@"readings"];
+            check(batch.count == 3 && [batch.lastObject[@"value"] isEqual:@[@99, @0]], @"PO sends all remaining samples in one batch");
+        }
+        uint32_t expected = statuses.count == 1 ? midnight : midnight + ([statuses.lastObject isEqual:@204] ? 23 : 1) * 3600;
+        NSNumber *expectedSpO2 = statuses.count == 1 ? @95 : [statuses.lastObject isEqual:@204] ? @99 : @96;
+        NSDictionary *accounts = poCursor.state[@"accounts"];
+        check([accounts[@"synthetic-patient"][serial] isEqual:@{@"timestamp":@(expected), @"spo2":expectedSpO2}] &&
+            [accounts[@"synthetic-patient"][@"bpwother"] isEqual:@7] &&
+            [accounts[@"other-patient"][serial] isEqual:@(UINT32_MAX)] && [bpCursor.state[@"timestamps"][serial] isEqual:@(UINT32_MAX)],
+            @"PO stores the raw timestamp and value from the latest successful request for this watch and account");
+
+        if ([statuses.lastObject isEqual:@204]) {
+            NSMutableData *badNotification = [bpPacket(0x73, 3, 0) mutableCopy];
+            ((uint8_t *)badNotification.mutableBytes)[15] ^= 1;
+            notifyHistory(plugin, device, badNotification);
+            check([plugin.testEvents.lastObject[@"event"] isEqual:@"packet_rejected"], @"an invalid checksum cannot signal PO receipt");
+            notifyHistory(plugin, device, bpPacket(0x73, 3, 0));
+            check([plugin.testEvents.lastObject isEqual:@{@"event":@"po_notification_received", @"details":@{}}],
+                @"log a validated PO notification before its queued history read can start");
+            check(device.writes.count == 3, @"a PO notification queues behind the SOS ACK");
+            [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+            check(device.writes.count == 4 && [device.writes.lastObject isEqualToData:bpPacket(0x2d, midnight + 43200, 0)], @"PO change notification starts a fresh PO read");
+            [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+            for (uint8_t sequence = 0; sequence < 4; sequence++) notifyHistory(plugin, device, poPacket(sequence, midnight));
+            check(plugin.historyPosts.count == 2, @"PO skips older samples and the unchanged sample at the cutoff");
+
+            NSMutableData *changedDay = [NSMutableData data];
+            for (uint8_t sequence = 0; sequence < 3; sequence++) [changedDay appendData:poPacket(sequence, midnight)];
+            NSMutableData *lastPacket = [poPacket(3, 0) mutableCopy];
+            uint8_t *bytes = lastPacket.mutableBytes;
+            bytes[3]--;
+            bytes[15]--;
+            [changedDay appendData:lastPacket];
+            [plugin.historyStatuses addObjectsFromArray:@[@503, @204]];
+            for (NSUInteger attempt = 0; attempt < 3; attempt++) {
+                notifyHistory(plugin, device, bpPacket(0x73, 3, 0));
+                [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+                notifyHistory(plugin, device, changedDay);
+                check(plugin.historyPosts.count == (attempt == 0 ? 3 : 4),
+                    @"retry a changed value at the latest timestamp after HTTP failure, then skip it after success");
+                NSArray *updated = plugin.historyPosts.lastObject[@"body"][@"readings"];
+                check(updated.count == 1 && [updated.firstObject[@"value"] isEqual:@[@98, @0]],
+                    @"the same-slot update posts only the changed sample");
+                check([poCursor.state[@"accounts"][@"synthetic-patient"][serial]
+                    isEqual:@{@"timestamp":@(expected), @"spo2":attempt == 0 ? @99 : @98}],
+                    @"the equal-time cursor changes value only after a successful request");
+            }
+
+            poCursor.state = @{@"accounts":@{@"synthetic-patient":@{serial:@(expected)}}};
+            notifyHistory(plugin, device, bpPacket(0x73, 3, 0));
+            [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+            notifyHistory(plugin, device, changedDay);
+            check(plugin.historyPosts.count == 5 && [poCursor.state[@"accounts"][@"synthetic-patient"][serial]
+                isEqual:@{@"timestamp":@(expected), @"spo2":@98}], @"a timestamp-only cursor learns its value after one successful upload");
+        }
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         CDVInvokedUrlCommand *startupInitialize = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{}] callbackId:@"startup" className:@"BluetoothLePlugin" methodName:@"initialize"];
@@ -404,6 +745,11 @@ int main(void) {
         NSDictionary *configuredIncidents = [laterPlugin valueForKey:@"bgSaved"][@"incidents"];
         check(configuredIncidents.count == 0, @"explicit disable and reconfigure discard the previous in-memory incident ledger");
         check(laterPlugin.posts.count == 1, @"resetting the disabled monitor never replays a request");
-        printf("Native restoration/ownership passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
+        testHistoryPackets();
+        testHistoryTimeZones();
+        testBackgroundHistory();
+        testPOHistoryPackets();
+        testBackgroundPOHistory();
+        printf("Native restoration/ownership and BP/PO history passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
     }
 }

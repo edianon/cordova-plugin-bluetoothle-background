@@ -5,11 +5,27 @@
 static NSString *const installKey = @"BLEBackground.installation";
 static NSString *const blockedKey = @"BLEBackground.recoveryBlocked";
 
+@interface BLEBackgroundStore ()
+@property(nonatomic) NSString *record;
+@property(nonatomic) NSString *blockPreference;
+@end
+
 @implementation BLEBackgroundStore
+- (instancetype)init {
+    return [self initWithRecord:@"restoration-v1"];
+}
+- (instancetype)initWithRecord:(NSString *)record {
+    self = [super init];
+    if (self) {
+        _record = [record copy];
+        _blockPreference = [record isEqual:@"restoration-v1"] ? blockedKey : [blockedKey stringByAppendingFormat:@".%@", record];
+    }
+    return self;
+}
 - (NSDictionary *)query {
     return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService:[NSBundle.mainBundle.bundleIdentifier ?: @"app" stringByAppendingString:@".bluetoothle-background"],
-        (__bridge id)kSecAttrAccount:@"restoration-v1"};
+        (__bridge id)kSecAttrAccount:self.record};
 }
 - (NSString *)installation {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -28,7 +44,7 @@ static NSString *const blockedKey = @"BLEBackground.recoveryBlocked";
     return NO;
 }
 - (NSDictionary *)load:(NSError **)error {
-    if ([NSUserDefaults.standardUserDefaults boolForKey:blockedKey]) return nil;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:self.blockPreference]) return nil;
     NSMutableDictionary *query = [self.query mutableCopy];
     query[(__bridge id)kSecReturnData] = @YES;
     CFTypeRef result = NULL;
@@ -52,13 +68,13 @@ static NSString *const blockedKey = @"BLEBackground.recoveryBlocked";
         status = SecItemAdd((__bridge CFDictionaryRef)insert, NULL);
     }
     if (status != errSecSuccess) { [self status:status error:error]; return NO; }
-    [NSUserDefaults.standardUserDefaults setBool:NO forKey:blockedKey];
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:self.blockPreference];
     [NSUserDefaults.standardUserDefaults synchronize];
     return YES;
 }
 - (BOOL)invalidate:(NSError **)error {
     // A failed Keychain deletion must never resurrect an old enabled account.
-    [NSUserDefaults.standardUserDefaults setBool:YES forKey:blockedKey];
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:self.blockPreference];
     [NSUserDefaults.standardUserDefaults synchronize];
     return [self status:SecItemDelete((__bridge CFDictionaryRef)self.query) error:error];
 }

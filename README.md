@@ -2,9 +2,9 @@
 
 A native iOS and Android companion for **`cordova-plugin-bluetoothle` 6.7.4**. It handles configured BLE notifications, acknowledgements and HTTP reporting while the app is backgrounded. Foreground BLE continues through the original plugin. iOS reuses its Bluetooth manager; Android retires the parent's GATT clients before the foreground service opens its exclusive GATT client.
 
-The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. The package contains no device-specific protocol or recipient configuration.
+The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. An optional iOS Urion BP Watch history reader adds native blood pressure (BP) and blood oxygen (PO/SpO2) extraction; the host supplies its API destination, authentication and reading metadata.
 
-This is an initial implementation. Automated protocol tests and native compile checks are available; the standalone package still needs physical iPhone testing in a host app before release.
+This is an unpublished implementation with automated protocol tests and native compile checks. Smartcare device results are described below; broader physical validation in each host app is still required before release.
 
 ## iOS native recovery (0.3.0)
 
@@ -79,6 +79,44 @@ cordova prepare ios
 The iOS `after_prepare` hook changes only the generated `BluetoothLePlugin` registration to `BLEBackgroundPlugin` and ensures `UIBackgroundModes` includes `bluetooth-central`. Source files are installed by `plugin.xml`. Other background modes are preserved. The hook refuses to overwrite an existing custom native class.
 
 Ensure the host app has an appropriate `NSBluetoothAlwaysUsageDescription` in its Info.plist. This package does not invent permission wording on the app's behalf. Rebuild the native app after installation; a web reload is insufficient.
+
+## iOS Urion BP Watch history
+
+After arming the existing Urion watch session in the foreground, prepare authenticated history delivery:
+
+```ts
+await background.setUrionBPHistory({
+    deviceId: selectedWatch.address,
+    session, // Same accountId and expiresAt as the armed recovery session.
+    url: preparedUploadURL,
+    headers: preparedPlainHeaders, // Includes x-auth-token.
+    device: apiDeviceId,
+    readingType: bpReadingTypeId,
+    poReadingType: poReadingTypeId, // Optional; omit to keep BP-only behavior.
+    source: apiSourceId
+});
+```
+
+This iOS-only API requires a matching armed recovery session, a foreground caller with native Bluetooth ownership released, HTTPS, a nonempty `x-auth-token`, and the Urion 16-byte `sum8` frame configuration. `poReadingType` must differ from the BP reading type. It provisions the upload configuration in device-only Keychain without starting a connection or sending a request. It reuses the armed session's connection and serialized command queue; SOS acknowledgements take priority over queued history commands. Android does not implement this reader.
+
+On background connection/restoration, after notification subscription is ready, native code schedules BP and then PO history when configured. Checksum-valid `73 02` BP and `73 03` PO data-change notifications schedule another read of their respective type. Response matching, pending work and upload progress are kept separate by type. A failed or timed-out GATT exchange blocks that type until a new connection, preventing late responses from being consumed by a new request. Identity failures block both types. Notifications report that data changed; they do not contain an exact-time PO measurement.
+
+The reader derives the `bpw…` serial from System ID (`180A` / `2A23`) on the native connection, independently of foreground scans. BP uses command `0x14`, requesting pages of 50 records with a maximum of ten pages per attempt. PO uses command `0x2D` for each Manila calendar day, initially covering today and the previous 29 days, then starting at the last uploaded day within that window. The PO index declares the sample interval; the observed watch interval is 60 minutes. Slots therefore have hourly timestamps even when a spot measurement was taken between hours. Zero samples are ignored. An exact spot-measurement time cannot be recovered from this history format.
+
+Both types preserve the existing Smartcare date adjustment: read the raw watch timestamp's clock components in `Asia/Manila`, interpret those components in the phone's current time zone, then convert to UTC for the payload's `date`. The payload's `timezone` is the phone time-zone identifier. Paging and saved upload progress use the raw watch timestamp, independently of this adjustment.
+
+Uploads POST `{ readings: [...] }` with the native serial, supplied `device`, `readingType` and `source`, `manual: "false"`, adjusted date/time zone, and these values:
+
+| Type | `readingValue` | `value` |
+| --- | --- | --- |
+| BP | `{ systolic, diastolic, pulseRate }` | `[systolic, diastolic, pulseRate]` |
+| PO | `{ spo2, pulseRate: 0 }` | `[spo2, 0]` |
+
+The oldest eligible reading is sent first. On HTTP success, all remaining eligible readings are sent in one batch. Every HTTP 2xx counts as success, including a JSON body containing `errorFound` or duplicate-reading errors. The response body is not used to decide success. Failure ends that type's attempt without UI error or automatic HTTP retry, and its remaining readings are discarded from memory. A later history read may fetch them again; there is no persisted failed-reading queue.
+
+Only successful requests advance the device-only Keychain cursor, scoped to the account and native watch serial. BP accepts timestamps strictly newer than its cursor. PO saves both raw timestamp and SpO2 and accepts a newer timestamp **or the same latest timestamp with a different SpO2**. A legacy timestamp-only PO cursor permits that slot once to learn its value. If the oldest probe succeeds and the remaining batch fails, only the probe's successful progress is retained. BP and PO cursors are independent. Disable/logout revokes recovery and upload credentials; successful-upload cursors remain scoped for later use by the same account and watch.
+
+The user confirmed BP history uploads on a physical iPhone both when minimized and after swipe-away. The user also observed background `po_notification_received` and an hourly latest-PO diagnostic. These observations do not establish every PO upload/relaunch case; complete physical testing remains with the host integrator. See [VALIDATION.md](VALIDATION.md) for earlier recovery validation.
 
 ## Install in Ionic/Capacitor
 
@@ -189,7 +227,7 @@ See [types/index.d.ts](types/index.d.ts) for the complete API.
 
 The first version requires the configured notification characteristic to support **Notify** and the command characteristic to support **Write with response**, even for configurations with no acknowledgement. It does not support indication-only characteristics or write-without-response acknowledgement. The OS's successful write callback records BLE acceptance; it cannot prove the peripheral acted on the packet.
 
-The stream assembler accepts fragmented or concatenated frames. It starts on the first notification byte after connection and consumes fixed-length frames; bad checksums discard that frame. It cannot recover alignment after missing/extra bytes without a new connection and does not implement variable-length framing, a start delimiter, CRC algorithms, or JavaScript-defined background parsers. Nonmatching packets are ignored by the companion; it does not run the app's ordinary measurements while backgrounded.
+The stream assembler accepts fragmented or concatenated frames. It starts on the first notification byte after connection and consumes fixed-length frames; bad checksums discard that frame. It cannot recover alignment after missing/extra bytes without a new connection and does not implement variable-length framing, a start delimiter, CRC algorithms, or JavaScript-defined background parsers. Packets that do not match generic notification rules can also reach the opt-in native Urion history reader. Other ordinary foreground measurement workflows do not run in the background.
 
 All native state runs on the existing manager's main queue. Do not call the packet engine directly from another queue.
 
@@ -247,7 +285,7 @@ Here `background` is the plugin import and `deviceConfiguration` contains the us
 
 **With a custom body, `preflight()` rejects without sending any request.** A POST to an action endpoint could perform the action just by testing connectivity. Skip that call in the host app; check connectivity separately only through a backend-defined safe mechanism. Default-envelope preflight behavior is unchanged.
 
-The complete configuration is a deep snapshot taken by `configure()`. Request headers and custom body are not added to status events, event history or public OS logs. They stay in memory unless opt-in iOS recovery stores them in device-only Keychain. Changes to the original JavaScript object do not update native configuration; configure again from the foreground after background ownership has ended. The plugin sends the supplied authentication as-is and does not run the app's login/token refresh workflow. No service-specific endpoint, recipient or payload is built into this plugin.
+The complete configuration is a deep snapshot taken by `configure()`. Request headers and custom body are not added to status events, event history or public OS logs. They stay in memory unless opt-in iOS recovery stores them in device-only Keychain. Changes to the original JavaScript object do not update native configuration; configure again from the foreground after background ownership has ended. The plugin sends the supplied authentication as-is and does not run the app's login/token refresh workflow. No service-specific endpoint or recipient is built into this plugin. The opt-in Urion reader constructs the history payload described above using host-supplied API metadata.
 
 `delivery_started` means the request was initiated. `delivery_succeeded` means an HTTP **2xx response** was received. It does not mean a caregiver received an alert or an emergency service was contacted. An HTTP failure, timeout, cancellation, or expiration records `delivery_failed`. With no destination, `delivery_skipped` is recorded. HTTP redirects are rejected so configured headers cannot be forwarded to another destination. On iOS, requests use an ephemeral session and a bounded background execution assertion. Android uses the foreground service and a bounded HTTP executor. Neither is a guaranteed delivery queue.
 
@@ -262,6 +300,10 @@ HTTPS is required by default. A local diagnostic HTTP endpoint also needs `allow
 - `acknowledgement_queued`, `acknowledgement_started`, `acknowledgement_written`, `acknowledgement_failed`
 - `delivery_started`, `delivery_succeeded`, `delivery_failed`, `delivery_skipped`
 - `packet_rejected`, `gatt_failed`, `bluetooth_unavailable`, `connection_retry_limit`, `background_monitor_stopped`
+- iOS Urion BP: `bp_history_read_started`, `bp_history_read_completed`, `bp_history_read_failed`, `bp_history_upload_completed`, `bp_history_upload_failed`
+- iOS Urion PO: `po_notification_received` records a checksum-valid data-change notification, even if upload scheduling is currently blocked; it does not confirm extraction or upload success.
+
+In Debug builds only, a completed background PO history read logs `po_history_latest` with the latest returned sample's adjusted UTC `date`, phone `timezone` and `spo2`, or `po_history_no_data`. This diagnostic can include a sample already uploaded; it is outside the persisted event ring and is omitted from non-Debug builds. Credentials and upload bodies are not logged. PO has no separate persisted read/upload-completion event in this implementation.
 
 Repeated-notification diagnostics are emitted to the OS log but omitted from the persisted ring so they cannot evict important outcomes. Xcode/device Console logs use `[BLEBackground]` and include event name and app state; read the full details through `getStatus()`. The ring persists across launches in private Application Support on iOS (protected until first unlock) or private app files on Android. Android flushes the ring asynchronously. `clearEvents()` clears the ring and records `events_cleared`. Review metadata/payload sensitivity in the host UI and backend.
 
@@ -269,7 +311,7 @@ Repeated-notification diagnostics are emitted to the OS log but omitted from the
 
 With `bluetooth-central` enabled, iOS can wake the app for Bluetooth events. The plugin handles notifications, acknowledgements, and optional HTTP reporting in native code while the WebView is suspended. Reception requires an active connection and notification subscription. See [reconnecting after range loss](#reconnecting-after-range-loss) for how the connection resumes. [Apple's Core Bluetooth background guide](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/CoreBluetoothBackgroundProcessingForIOSApps/PerformingTasksWhileYourAppIsInTheBackground.html)
 
-The same native path can handle other notifications that fit the configured packet format and rules. The Smarthealth host currently configures it for SOS. Collecting blood pressure readings in the background would require the relevant watch notifications or command exchange, native measurement handling, and an upload flow that can retain readings for retry. ASK supplies the accessory authorization used by this flow.
+The same native path can handle other notifications that fit the configured packet format and rules. The Smartcare host configures SOS plus the optional native BP/PO history reader described above. History delivery uses prepared foreground authentication and saved successful-upload cursors; failed readings are not retained for retry. ASK supplies accessory authorization, while native code owns the connection, commands and uploads.
 
 iOS 0.3.0 implements opt-in Core Bluetooth recovery as described above. Authorization is provided by the separate AccessorySetupKit plugin. Relaunch and reception depend on Apple's rules and physical validation; they are never guaranteed. Android process recovery remains unimplemented. After expiry, revocation, inaccessible/corrupt recovery, or unrecoverable connection failure, reopen/sign in and prepare a fresh configuration.
 
@@ -288,7 +330,7 @@ npm run check:types
 npm pack --dry-run
 ```
 
-Native iOS tests require macOS and Xcode/Command Line Tools. Android JVM tests require JDK 17+ and an `org.json:json` JVM jar; `scripts/test-android.cjs` accepts `BLE_BACKGROUND_JSON_JAR` or finds an existing Gradle-cache copy. Tests use synthetic packets and mocked delivery; they do not use Bluetooth hardware or contact any endpoint. They cover checksums, fragmented/concatenated frames, matching, deduplication boundaries, echo/fixed/no acknowledgements, serialized writes, bounded retries, delivery outcomes, config validation, bridge routing, and installer conflicts/idempotence. Request-construction tests cover the default envelope, exact custom JSON bodies, headers, timeout, snapshot behavior and rejection of custom-body preflight. Host lifecycle and physical BLE behavior need separate device testing.
+Native iOS tests require macOS and Xcode/Command Line Tools. Android JVM tests require JDK 17+ and an `org.json:json` JVM jar; `scripts/test-android.cjs` accepts `BLE_BACKGROUND_JSON_JAR` or finds an existing Gradle-cache copy. Tests use synthetic packets and mocked delivery; they do not use Bluetooth hardware or contact any endpoint. They cover checksums, fragmented/concatenated frames, matching, deduplication boundaries, echo/fixed/no acknowledgements, serialized writes, bounded retries, delivery outcomes, config validation, bridge routing, and installer conflicts/idempotence. Request-construction tests cover the default envelope, exact custom JSON bodies, headers, timeout, snapshot behavior and rejection of custom-body preflight. Mocked iOS history tests cover native identity, BP paging, PO day/interval parsing, time-zone adjustment, independent response matching, oldest-first/batch delivery, HTTP 2xx acceptance, failure cleanup and account/watch cursor isolation including equal-timestamp PO value changes. Host lifecycle and physical BLE behavior need separate device testing.
 
 For a device test, first configure **without reporting**. Initialize the existing BLE plugin, select/cache the peripheral, arm, background the app, trigger the configured device event, and inspect `[BLEBackground]` logs. Confirm acknowledgement behavior with the peripheral manufacturer; it may dismiss a device alert. Return to foreground, await `suspend()`, inspect event history and resume ordinary communication. Only then test an explicitly selected diagnostic server. Also test Bluetooth off/on, disconnect/reconnect and foreground transitions without Xcode attached.
 
@@ -310,6 +352,10 @@ To publish on GitHub, put this directory's contents in your chosen repository, i
 
 ### v0.3.0 — iOS native recovery (unpublished)
 
+- Add opt-in native Urion BP/PO history extraction and authenticated uploads on the existing armed connection, including System ID serial discovery and shared serialized commands with SOS priority.
+- Preserve the Smartcare watch-clock adjustment and independent account/watch upload cursors; permit updated PO values at the latest saved timestamp.
+- Send the oldest eligible reading first, then the remainder in one batch; accept all HTTP 2xx responses and discard failed in-memory readings.
+- Add PO notification diagnostics, a Debug-only latest-sample log, and mocked history parsing, upload and recovery regression tests.
 - Restore pending connections and notification subscriptions at native launch using a stable Core Bluetooth restoration identifier.
 - Save account-scoped recovery configuration and incident state in the device-only Keychain, with credential expiry and revocation on disable or logout.
 - Coordinate the shared Bluetooth manager with AccessorySetupKit authorization and the handoff back to foreground scanning.

@@ -1,10 +1,25 @@
 #import "BLEBackgroundPlugin.h"
+#import "BLEBackgroundBPHistory.h"
+#import "BLEBackgroundPOHistory.h"
 #import "BLEBackgroundProtocol.h"
 #import "BLEBackgroundReporting.h"
 #import "BLEBackgroundStore.h"
 #import <UIKit/UIKit.h>
 #import <os/log.h>
 #import <math.h>
+
+typedef NS_ENUM(NSUInteger, BLEBPIdentityStage) {
+    BLEBPIdentityIdle,
+    BLEBPIdentityService,
+    BLEBPIdentityCharacteristic,
+    BLEBPIdentityRead
+};
+
+typedef NS_OPTIONS(NSUInteger, BLEHistoryKind) {
+    BLEHistoryNone = 0,
+    BLEHistoryBP = 1 << 0,
+    BLEHistoryPO = 1 << 1
+};
 
 @interface BLEBackgroundPlugin () <NSURLSessionTaskDelegate>
 @property(nonatomic) BOOL bgInitialized;
@@ -40,6 +55,22 @@
 @property(nonatomic) NSURLSession *bgSession;
 @property(nonatomic) NSMutableSet<NSURLSessionTask *> *bgRequests;
 @property(nonatomic) UIBackgroundTaskIdentifier bgBackgroundTask;
+@property(nonatomic) BLEBackgroundStore *bgHistoryStore;
+@property(nonatomic) BLEBackgroundStore *bgPOHistoryStore;
+@property(nonatomic) NSMutableDictionary *bgPOHistoryAccounts;
+@property(nonatomic) id<BLEBackgroundHistoryReader> bgHistory;
+@property(nonatomic) BLEHistoryKind bgHistoryKind;
+@property(nonatomic) BLEBPIdentityStage bgHistoryIdentityStage;
+@property(nonatomic) CBCharacteristic *bgHistoryIdentityCharacteristic;
+@property(nonatomic) NSString *bgHistorySerial;
+@property(nonatomic) NSMutableDictionary *bgHistoryCursors;
+@property(nonatomic) NSUInteger bgHistoryRevision;
+@property(nonatomic) NSUInteger bgHistoryPage;
+@property(nonatomic) BOOL bgHistoryStarted;
+@property(nonatomic) BLEHistoryKind bgHistoryBlocked;
+@property(nonatomic) BLEHistoryKind bgHistoryPending;
+@property(nonatomic) BOOL bgHistoryWritePending;
+@property(nonatomic) BOOL bgHistoryAcceptingPackets;
 @end
 
 static NSString *const BGRestoreIdentifier = @"cordova.bluetoothle-background.central.v1";
@@ -200,6 +231,9 @@ static BLEBackgroundPlugin *BGSharedPlugin;
     self.bgArmed = NO;
     self.bgSaved[@"armed"] = @NO;
     self.bgSaved[@"configuration"] = self.bgProtocol.configuration;
+    if (![self.bgSaved[@"urionBPHistory"][@"deviceId"] isEqual:self.bgDeviceID.UUIDString]) {
+        [self.bgSaved removeObjectForKey:@"urionBPHistory"];
+    }
     if (!self.bgProtocol.configuration[@"restoration"]) [self.bgStore invalidate:nil];
     if (self.bgProtocol.configuration[@"restoration"] && ![self.bgStore save:self.bgSaved error:&error]) {
         self.bgProtocol = nil;
@@ -243,6 +277,7 @@ static BLEBackgroundPlugin *BGSharedPlugin;
     engine.writePacket = ^(NSData *packet, NSUInteger timeoutMs, void (^completion)(NSError *)) {
         [weakSelf bgWrite:packet timeoutMs:timeoutMs completion:completion];
     };
+    engine.receiveValidatedPacket = ^(NSData *packet) { [weakSelf bgReceiveHistoryPacket:packet]; };
     engine.deliverIncident = ^(NSDictionary *incident, void (^completion)(NSError *)) {
         [weakSelf bgPost:incident reporting:reporting completion:^(NSError *error, NSInteger status) { completion(error); }];
     };
@@ -258,6 +293,41 @@ static BLEBackgroundPlugin *BGSharedPlugin;
 - (BOOL)bgRecoveryValid {
     return !self.bgProtocol.configuration[@"restoration"] ||
         [BLEBackgroundStore canRestore:self.bgSaved now:NSDate.date.timeIntervalSince1970];
+}
+
+// Provision only the REST configuration. The serial is read from the watch
+// natively, and this command does not replace or re-arm the SOS engine.
+- (void)backgroundSetUrionBPHistory:(CDVInvokedUrlCommand *)command {
+    NSDictionary *options = [command argumentAtIndex:0 withDefault:@{} andClass:NSDictionary.class];
+    NSDictionary *session = options[@"session"];
+    NSString *device = options[@"deviceId"];
+    NSUUID *identifier = [device isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:device] : nil;
+    id poReadingType = options[@"poReadingType"];
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || self.bgOwnsBluetooth ||
+        !self.bgArmed || ![BLEBackgroundStore canRestore:self.bgSaved now:NSDate.date.timeIntervalSince1970] ||
+        ![identifier isEqual:self.bgDeviceID] ||
+        ![session isKindOfClass:NSDictionary.class] || ![session isEqual:self.bgSaved[@"session"]] ||
+        ![BLEBackgroundBPHistory validUploadOptions:options] ||
+        (poReadingType && (![poReadingType isKindOfClass:NSString.class] || ![poReadingType length] ||
+            [poReadingType isEqual:options[@"readingType"]])) ||
+        ![self.bgProtocol.configuration[@"packetLength"] isEqual:@16] ||
+        ![self.bgProtocol.configuration[@"checksum"] isEqual:@"sum8"]) {
+        [self bgReply:command error:@"BP history needs a matching armed iOS watch and upload configuration."];
+        return;
+    }
+    NSMutableDictionary *value = [@{@"deviceId":identifier.UUIDString, @"session":session, @"url":options[@"url"],
+        @"headers":options[@"headers"], @"device":options[@"device"], @"readingType":options[@"readingType"], @"source":options[@"source"]} mutableCopy];
+    value[@"poReadingType"] = poReadingType;
+    if ([value isEqual:self.bgSaved[@"urionBPHistory"]]) { [self bgReply:command error:nil]; return; }
+    NSMutableDictionary *updated = [self.bgSaved mutableCopy];
+    updated[@"urionBPHistory"] = value;
+    NSError *error;
+    if (![self.bgStore save:updated error:&error]) {
+        [self bgReply:command error:error.localizedDescription ?: @"Could not save BP upload configuration."];
+        return;
+    }
+    self.bgSaved = updated;
+    [self bgReply:command error:nil];
 }
 
 - (void)backgroundSetSession:(CDVInvokedUrlCommand *)command {
@@ -347,6 +417,7 @@ static BLEBackgroundPlugin *BGSharedPlugin;
         // discard credentials/configuration from durable recovery on disable.
         [self.bgSaved removeObjectForKey:@"configuration"];
         [self.bgSaved removeObjectForKey:@"incidents"];
+        [self.bgSaved removeObjectForKey:@"urionBPHistory"];
     }
     if (self.bgAccessorySetup && !centralManager && self.bgDisconnecting.count == 0) {
         [self backgroundFinishAccessorySetup:command]; return;
@@ -484,6 +555,7 @@ static BLEBackgroundPlugin *BGSharedPlugin;
     self.bgSubscriptionPending = NO;
     self.bgNotifyCharacteristic = nil;
     self.bgWriteCharacteristic = nil;
+    [self bgResetHistoryConnection];
     [self bgCompleteWrite:[self bgError:@"Background connection ended before acknowledgement completed."]];
     // A Bluetooth power change can leave no cancellation callback to wait for.
     for (NSUUID *identifier in self.bgDisconnecting.copy) {
@@ -505,6 +577,7 @@ static BLEBackgroundPlugin *BGSharedPlugin;
     self.bgOwnsBluetooth = self.bgAccessorySetup;
     self.bgRunning = NO;
     self.bgPeripheral = nil;
+    [self bgResetHistoryConnection];
     [self.bgProtocol resetStream];
     [self bgEndHandoffTime];
     if (self.bgAccessorySetup) {
@@ -533,7 +606,7 @@ static BLEBackgroundPlugin *BGSharedPlugin;
         completion([self bgError:@"Configured command characteristic is unavailable."]); return;
     }
     if (packet.length > [self.bgPeripheral maximumWriteValueLengthForType:CBCharacteristicWriteWithResponse]) {
-        completion([self bgError:@"Acknowledgement exceeds this connection's maximum write length."]); return;
+        completion([self bgError:@"Command exceeds this connection's maximum write length."]); return;
     }
     self.bgWriteCompletion = completion;
     NSUInteger generation = ++self.bgWriteGeneration;
@@ -545,7 +618,7 @@ static BLEBackgroundPlugin *BGSharedPlugin;
         self.bgSubscriptionPending = NO;
         self.bgNotifyCharacteristic = nil;
         self.bgWriteCharacteristic = nil;
-        [self bgCompleteWrite:[self bgError:@"BLE acknowledgement timed out."]];
+        [self bgCompleteWrite:[self bgError:@"BLE command timed out."]];
         [self->centralManager cancelPeripheralConnection:self.bgPeripheral];
     });
 }
@@ -554,6 +627,274 @@ static BLEBackgroundPlugin *BGSharedPlugin;
     void (^completion)(NSError *) = self.bgWriteCompletion;
     self.bgWriteCompletion = nil;
     if (completion) completion(error);
+}
+
+- (NSDictionary *)bgHistoryOptionsForKind:(BLEHistoryKind)kind {
+    NSDictionary *options = self.bgSaved[@"urionBPHistory"];
+    if (!self.bgRunning || !self.bgArmed || ![options isKindOfClass:NSDictionary.class] || ![self bgRecoveryValid] ||
+        ![options[@"deviceId"] isEqual:self.bgDeviceID.UUIDString] ||
+        ![options[@"session"] isEqual:self.bgSaved[@"session"]]) return nil;
+    if (kind == BLEHistoryPO) {
+        NSString *readingType = options[@"poReadingType"];
+        if (![readingType isKindOfClass:NSString.class] || !readingType.length || [readingType isEqual:options[@"readingType"]]) return nil;
+        NSMutableDictionary *poOptions = options.mutableCopy;
+        poOptions[@"readingType"] = readingType;
+        return poOptions;
+    }
+    return options;
+}
+
+- (NSDictionary *)bgHistoryOptions {
+    return [self bgHistoryOptionsForKind:self.bgHistoryKind];
+}
+
+- (void)bgFinishHistory:(BOOL)success {
+    if (!success) self.bgHistoryPending &= ~self.bgHistoryKind;
+    self.bgHistoryRevision++;
+    self.bgHistoryKind = BLEHistoryNone;
+    self.bgHistory = nil;
+    self.bgHistoryCursors = nil;
+    self.bgPOHistoryAccounts = nil;
+    self.bgHistoryIdentityStage = BLEBPIdentityIdle;
+    self.bgHistoryIdentityCharacteristic = nil;
+    self.bgHistoryWritePending = NO;
+    self.bgHistoryAcceptingPackets = NO;
+    if (self.bgHistoryPending) {
+        NSUInteger revision = self.bgHistoryRevision;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (revision == self.bgHistoryRevision) [self bgRunPendingHistory];
+        });
+    }
+}
+
+- (void)bgResetHistoryConnection {
+    self.bgHistoryPending = BLEHistoryNone;
+    [self bgFinishHistory:NO];
+    self.bgHistoryStarted = NO;
+    self.bgHistoryBlocked = BLEHistoryNone;
+    self.bgHistorySerial = nil;
+}
+
+- (void)bgHistoryGATTFailed {
+    // A late response has no request identifier. Wait for a new connection
+    // before issuing another request after a failed or timed-out GATT phase.
+    self.bgHistoryBlocked |= self.bgHistoryIdentityStage == BLEBPIdentityIdle ? self.bgHistoryKind : (BLEHistoryBP | BLEHistoryPO);
+    self.bgHistoryPending &= ~self.bgHistoryBlocked;
+    if (self.bgHistoryKind == BLEHistoryBP) [self bgRecord:@"bp_history_read_failed" details:@{}];
+    [self bgFinishHistory:NO];
+}
+
+- (void)bgStartInitialHistory {
+    if (self.bgHistoryStarted || ![self bgHistoryOptionsForKind:BLEHistoryBP]) return;
+    self.bgHistoryStarted = YES;
+    self.bgHistoryPending |= BLEHistoryBP;
+    if ([self bgHistoryOptionsForKind:BLEHistoryPO]) self.bgHistoryPending |= BLEHistoryPO;
+    [self bgRunPendingHistory];
+}
+
+- (void)bgRunPendingHistory {
+    if (self.bgHistoryKind != BLEHistoryNone || !self.bgNotifyCharacteristic.isNotifying) return;
+    BLEHistoryKind available = self.bgHistoryPending & ~self.bgHistoryBlocked;
+    if (!available) return;
+    self.bgHistoryKind = available & BLEHistoryBP ? BLEHistoryBP : BLEHistoryPO;
+    self.bgHistoryPending &= ~self.bgHistoryKind;
+    if (![self bgHistoryOptions]) { [self bgFinishHistory:NO]; return; }
+    if (self.bgHistorySerial) {
+        [self bgBeginHistoryRead];
+        return;
+    }
+    self.bgHistoryIdentityStage = BLEBPIdentityService;
+    NSUInteger revision = self.bgHistoryRevision;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (revision == self.bgHistoryRevision && self.bgHistoryIdentityStage != BLEBPIdentityIdle) [self bgHistoryGATTFailed];
+    });
+    CBService *service = [self bgHistoryIdentityService];
+    if (service) [self bgDiscoverHistoryIdentity:service];
+    else [self.bgPeripheral discoverServices:@[[CBUUID UUIDWithString:@"180A"]]];
+}
+
+- (CBService *)bgHistoryIdentityService {
+    for (CBService *service in self.bgPeripheral.services) {
+        if ([service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]]) return service;
+    }
+    return nil;
+}
+
+- (void)bgDiscoverHistoryIdentity:(CBService *)service {
+    self.bgHistoryIdentityStage = BLEBPIdentityCharacteristic;
+    if (![self bgReadHistoryIdentity:service]) {
+        [self.bgPeripheral discoverCharacteristics:@[[CBUUID UUIDWithString:@"2A23"]] forService:service];
+    }
+}
+
+- (BOOL)bgReadHistoryIdentity:(CBService *)service {
+    for (CBCharacteristic *characteristic in service.characteristics) {
+        if (![characteristic.UUID isEqual:[CBUUID UUIDWithString:@"2A23"]]) continue;
+        if (!(characteristic.properties & CBCharacteristicPropertyRead)) break;
+        self.bgHistoryIdentityStage = BLEBPIdentityRead;
+        self.bgHistoryIdentityCharacteristic = characteristic;
+        [self.bgPeripheral readValueForCharacteristic:characteristic];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)bgBeginHistoryRead {
+    NSDictionary *options = [self bgHistoryOptions];
+    if (!options) { [self bgFinishHistory:NO]; return; }
+    BOOL isPO = self.bgHistoryKind == BLEHistoryPO;
+    if (isPO && !self.bgPOHistoryStore) self.bgPOHistoryStore = [[BLEBackgroundStore alloc] initWithRecord:@"po-history-v1"];
+    if (!isPO && !self.bgHistoryStore) self.bgHistoryStore = [[BLEBackgroundStore alloc] initWithRecord:@"bp-history-v1"];
+    BLEBackgroundStore *store = isPO ? self.bgPOHistoryStore : self.bgHistoryStore;
+    NSError *error;
+    NSDictionary *saved = [store load:&error];
+    if (error) { [self bgFinishHistory:NO]; return; }
+    NSString *account = options[@"session"][@"accountId"];
+    NSDictionary *cursors = [saved[@"accountId"] isEqual:account] ? saved[@"timestamps"] : nil;
+    if (isPO) {
+        NSDictionary *accounts = saved[@"accounts"];
+        self.bgPOHistoryAccounts = [accounts isKindOfClass:NSDictionary.class] ? accounts.mutableCopy : [NSMutableDictionary dictionary];
+        cursors = self.bgPOHistoryAccounts[account];
+    }
+    self.bgHistoryCursors = [cursors isKindOfClass:NSDictionary.class] ? [cursors mutableCopy] : [NSMutableDictionary dictionary];
+    id cursor = self.bgHistoryCursors[self.bgHistorySerial];
+    NSDictionary *poCursor = isPO && [cursor isKindOfClass:NSDictionary.class] ? cursor : nil;
+    NSNumber *timestamp = poCursor ? poCursor[@"timestamp"] : cursor;
+    uint32_t cutoff = [timestamp isKindOfClass:NSNumber.class] ? timestamp.unsignedIntValue : 0;
+    if (isPO) {
+        // A timestamp-only cursor has no known SpO2. Allow its slot once and
+        // learn the value only after a successful upload. Zero is not a sample.
+        NSNumber *spo2 = poCursor[@"spo2"];
+        uint8_t uploadedSpO2 = [spo2 isKindOfClass:NSNumber.class] ? spo2.unsignedCharValue : 0;
+        self.bgHistory = [[BLEBackgroundPOHistory alloc] initWithSerial:self.bgHistorySerial
+            lastUploadedTimestamp:cutoff spo2:uploadedSpO2 now:NSDate.date];
+    } else {
+        self.bgHistory = [[BLEBackgroundBPHistory alloc] initWithSerial:self.bgHistorySerial afterTimestamp:cutoff];
+        [self bgRecord:@"bp_history_read_started" details:@{}];
+    }
+    [self bgRequestHistoryPage];
+}
+
+- (void)bgRequestHistoryPage {
+    NSUInteger revision = self.bgHistoryRevision;
+    NSUInteger page = ++self.bgHistoryPage;
+    NSData *request = [self.bgHistory beginPage];
+    self.bgHistoryWritePending = YES;
+    __weak typeof(self) weakSelf = self;
+    [self.bgProtocol enqueueCommand:request timeoutMs:3000 shouldWrite:^BOOL{
+        BLEBackgroundPlugin *plugin = weakSelf;
+        if (!plugin || revision != plugin.bgHistoryRevision || ![plugin bgHistoryOptions]) return NO;
+        plugin.bgHistoryAcceptingPackets = YES;
+        return YES;
+    } completion:^(NSError *error) {
+        BLEBackgroundPlugin *plugin = weakSelf;
+        if (!plugin || revision != plugin.bgHistoryRevision) return;
+        plugin.bgHistoryWritePending = NO;
+        if (error) [plugin bgHistoryGATTFailed];
+        else [plugin bgAdvanceHistory];
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (revision == self.bgHistoryRevision && page == self.bgHistoryPage && self.bgHistory &&
+            (self.bgHistoryWritePending || self.bgHistory.result == BLEHistoryReceiving)) [self bgHistoryGATTFailed];
+    });
+}
+
+- (void)bgReceiveHistoryPacket:(NSData *)packet {
+    if (packet.length != 16) return;
+    const uint8_t *bytes = packet.bytes;
+    if (bytes[0] == 0x73 && (bytes[1] == 0x02 || bytes[1] == 0x03)) {
+        BLEHistoryKind kind = bytes[1] == 0x02 ? BLEHistoryBP : BLEHistoryPO;
+        if (kind == BLEHistoryPO) [self bgRecord:@"po_notification_received" details:@{}];
+        if (!(self.bgHistoryBlocked & kind) && [self bgHistoryOptionsForKind:kind]) {
+            self.bgHistoryPending |= kind;
+            [self bgRunPendingHistory];
+        }
+    } else if (self.bgHistoryAcceptingPackets && [self bgHistoryOptions]) {
+        [self.bgHistory receivePacket:packet];
+        [self bgAdvanceHistory];
+    }
+}
+
+- (void)bgAdvanceHistory {
+    if (self.bgHistoryWritePending || !self.bgHistoryAcceptingPackets || self.bgHistory.result == BLEHistoryReceiving) return;
+    self.bgHistoryAcceptingPackets = NO;
+    if (self.bgHistory.result == BLEHistoryFailed) {
+        [self bgHistoryGATTFailed];
+    } else if (self.bgHistory.result == BLEHistoryNextPage) {
+        NSUInteger revision = self.bgHistoryRevision;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (revision == self.bgHistoryRevision && [self bgHistoryOptions]) [self bgRequestHistoryPage];
+        });
+    } else {
+        NSDictionary *options = [self bgHistoryOptions];
+        if (!options) { [self bgFinishHistory:NO]; return; }
+        NSTimeZone *phoneTimeZone = NSTimeZone.localTimeZone;
+#if DEBUG
+        if (self.bgHistoryKind == BLEHistoryPO && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) {
+            BLEBackgroundPOHistory *history = (BLEBackgroundPOHistory *)self.bgHistory;
+            NSDictionary *latest = [history latestReadingWithMetadata:options phoneTimeZone:phoneTimeZone];
+            // Show only the requested sample in Debug, outside the persisted event log.
+            if (latest) {
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                    "[BLEBackground] event=po_history_latest state=background date=%{public}@ timezone=%{public}@ spo2=%{public}u",
+                    latest[@"date"], latest[@"timezone"], [latest[@"readingValue"][@"spo2"] unsignedIntValue]);
+            } else {
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[BLEBackground] event=po_history_no_data state=background");
+            }
+        }
+#endif
+        NSArray *readings = [self.bgHistory readingsWithMetadata:options phoneTimeZone:phoneTimeZone];
+        if (self.bgHistoryKind == BLEHistoryBP) [self bgRecord:@"bp_history_read_completed" details:@{@"count":@(readings.count)}];
+        if (!readings.count) { [self bgFinishHistory:YES]; return; }
+        [self bgUploadHistory:readings];
+    }
+}
+
+- (BOOL)bgSaveHistoryCursorForReading:(NSDictionary *)reading {
+    NSDictionary *options = [self bgHistoryOptions];
+    if (!options) return NO;
+    NSNumber *timestamp = reading[@"timestamp"];
+    NSString *account = options[@"session"][@"accountId"];
+    if (self.bgHistoryKind == BLEHistoryPO) {
+        self.bgHistoryCursors[self.bgHistorySerial] = @{@"timestamp":timestamp, @"spo2":reading[@"payload"][@"readingValue"][@"spo2"]};
+        self.bgPOHistoryAccounts[account] = self.bgHistoryCursors;
+        return [self.bgPOHistoryStore save:@{@"accounts":self.bgPOHistoryAccounts} error:nil];
+    }
+    self.bgHistoryCursors[self.bgHistorySerial] = timestamp;
+    return [self.bgHistoryStore save:@{@"accountId":account, @"timestamps":self.bgHistoryCursors} error:nil];
+}
+
+- (void)bgUploadHistory:(NSArray<NSDictionary *> *)readings {
+    NSUInteger revision = self.bgHistoryRevision;
+    NSDictionary *first = readings.firstObject;
+    [self bgPostHistoryReadings:@[first] completion:^(BOOL success) {
+        if (revision != self.bgHistoryRevision) return;
+        if (!success) { [self bgFinishHistory:NO]; return; }
+        // The probe is oldest. If the next reading has the same second, only
+        // advance after the whole second has been accepted.
+        if ((readings.count == 1 || ![first[@"timestamp"] isEqual:readings[1][@"timestamp"]]) &&
+            ![self bgSaveHistoryCursorForReading:first]) { [self bgFinishHistory:NO]; return; }
+        if (readings.count == 1) { [self bgFinishHistory:YES]; return; }
+        NSArray *remaining = [readings subarrayWithRange:NSMakeRange(1, readings.count - 1)];
+        [self bgPostHistoryReadings:remaining completion:^(BOOL batchSuccess) {
+            if (revision != self.bgHistoryRevision) return;
+            [self bgFinishHistory:batchSuccess && [self bgSaveHistoryCursorForReading:readings.lastObject]];
+        }];
+    }];
+}
+
+- (void)bgPostHistoryReadings:(NSArray<NSDictionary *> *)readings completion:(void (^)(BOOL))completion {
+    NSDictionary *options = [self bgHistoryOptions];
+    if (!options) { completion(NO); return; }
+    NSDictionary *body = @{@"readings":[readings valueForKey:@"payload"]};
+    NSDictionary *reporting = @{@"url":options[@"url"], @"headers":options[@"headers"], @"body":body};
+    BOOL isBP = self.bgHistoryKind == BLEHistoryBP;
+    [self bgPost:@{} reporting:reporting completion:^(NSError *error, NSInteger status) {
+        // HTTP success is final even when the API's JSON contains errorFound.
+        BOOL success = !error && status >= 200 && status < 300;
+        if (isBP) [self bgRecord:success ? @"bp_history_upload_completed" : @"bp_history_upload_failed" details:@{@"count":@(readings.count), @"status":@(status)}];
+        completion(success);
+    }];
 }
 
 - (void)bgPost:(NSDictionary *)payload reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion {
@@ -740,6 +1081,7 @@ BG_GUARD(rssi)
     if (self.bgNotifyCharacteristic.isNotifying) {
         self.bgConnectionFailures = 0;
         [self bgRecord:@"notifications_restored" details:@{}];
+        [self bgStartInitialHistory];
     } else if (!self.bgSubscriptionPending) {
         self.bgSubscriptionPending = YES;
         [self.bgPeripheral setNotifyValue:YES forCharacteristic:self.bgNotifyCharacteristic];
@@ -785,6 +1127,7 @@ BG_GUARD(rssi)
         self.bgSubscriptionPending = NO;
         self.bgNotifyCharacteristic = nil;
         self.bgWriteCharacteristic = nil;
+        [self bgResetHistoryConnection];
         [self bgCompleteWrite:[self bgError:@"Bluetooth became unavailable."]];
         // Powered-off/reset managers can omit individual disconnect callbacks.
         // Retain ownership while armed, but do not retain a stale peripheral
@@ -830,6 +1173,7 @@ BG_GUARD(rssi)
         self.bgSubscriptionPending = NO;
         self.bgNotifyCharacteristic = nil;
         self.bgWriteCharacteristic = nil;
+        [self bgResetHistoryConnection];
         [self bgCompleteWrite:[self bgError:@"Device disconnected."]];
         self.bgPeripheral = nil;
         if (self.bgRunning && (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground || self.bgRecoveringAtLaunch)) [self bgConnect];
@@ -848,6 +1192,13 @@ BG_GUARD(rssi)
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didDiscoverServices:error]; return; }
     if (!self.bgRunning) return;
+    if (self.bgHistoryIdentityStage == BLEBPIdentityService) {
+        CBService *service = [self bgHistoryIdentityService];
+        if (!error && service) [self bgDiscoverHistoryIdentity:service];
+        else [self bgHistoryGATTFailed];
+        return;
+    }
+    if (self.bgDiscoveryStage != 1) return;
     for (CBService *service in peripheral.services) {
         if ([service.UUID isEqual:[CBUUID UUIDWithString:self.bgProtocol.configuration[@"serviceUuid"]]] && !error) {
             if (self.bgDiscoveryStage == 2) return;
@@ -861,7 +1212,12 @@ BG_GUARD(rssi)
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didDiscoverCharacteristicsForService:service error:error]; return; }
-    if (!self.bgRunning || ![service.UUID isEqual:[CBUUID UUIDWithString:self.bgProtocol.configuration[@"serviceUuid"]]]) return;
+    if (!self.bgRunning) return;
+    if (self.bgHistoryIdentityStage == BLEBPIdentityCharacteristic && [service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]]) {
+        if (error || ![self bgReadHistoryIdentity:service]) [self bgHistoryGATTFailed];
+        return;
+    }
+    if (![service.UUID isEqual:[CBUUID UUIDWithString:self.bgProtocol.configuration[@"serviceUuid"]]]) return;
     for (CBCharacteristic *characteristic in service.characteristics) {
         if ([characteristic.UUID isEqual:[CBUUID UUIDWithString:self.bgProtocol.configuration[@"notifyCharacteristicUuid"]]]) self.bgNotifyCharacteristic = characteristic;
         if ([characteristic.UUID isEqual:[CBUUID UUIDWithString:self.bgProtocol.configuration[@"writeCharacteristicUuid"]]]) self.bgWriteCharacteristic = characteristic;
@@ -879,13 +1235,24 @@ BG_GUARD(rssi)
     if (!self.bgRunning || characteristic != self.bgNotifyCharacteristic) return;
     self.bgSubscriptionPending = NO;
     [self bgRecord:(!error && characteristic.isNotifying) ? @"notifications_enabled" : @"notifications_failed" details:error ? @{@"error":error.localizedDescription} : @{}];
-    if (!error && characteristic.isNotifying) self.bgConnectionFailures = 0;
-    if (error || !characteristic.isNotifying) [self bgEnterForeground];
+    if (!error && characteristic.isNotifying) {
+        self.bgConnectionFailures = 0;
+        [self bgStartInitialHistory];
+    } else [self bgEnterForeground];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didUpdateValueForCharacteristic:characteristic error:error]; return; }
-    if (!self.bgRunning || error || characteristic != self.bgNotifyCharacteristic || !characteristic.isNotifying) return;
+    if (!self.bgRunning) return;
+    if (self.bgHistoryIdentityStage == BLEBPIdentityRead && characteristic == self.bgHistoryIdentityCharacteristic) {
+        self.bgHistorySerial = error ? nil : [BLEBackgroundBPHistory serialFromSystemID:characteristic.value];
+        if (!self.bgHistorySerial) { [self bgHistoryGATTFailed]; return; }
+        self.bgHistoryIdentityStage = BLEBPIdentityIdle;
+        self.bgHistoryIdentityCharacteristic = nil;
+        [self bgBeginHistoryRead];
+        return;
+    }
+    if (error || characteristic != self.bgNotifyCharacteristic || !characteristic.isNotifying) return;
     if (![self bgRecoveryValid]) {
         self.bgArmed = NO; [self.bgStore invalidate:nil];
         [self bgRecord:@"recovery_expired" details:@{}]; [self bgEnterForeground]; return;

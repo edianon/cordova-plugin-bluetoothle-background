@@ -9,6 +9,7 @@
 @interface BLEBackgroundPlugin : BluetoothLePlugin
 + (void)restoreAtLaunch:(NSDictionary *)launchOptions NS_SWIFT_NAME(restore(atLaunch:));
 - (void)backgroundSetSession:(CDVInvokedUrlCommand *)command;
+- (void)backgroundSetUrionBPHistory:(CDVInvokedUrlCommand *)command;
 - (void)backgroundPrepareAccessorySetup:(CDVInvokedUrlCommand *)command;
 - (void)backgroundFinishAccessorySetup:(CDVInvokedUrlCommand *)command;
 - (void)backgroundConfigure:(CDVInvokedUrlCommand *)command;

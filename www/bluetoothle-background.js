@@ -24,5 +24,6 @@ exports.clearEvents = function () { return call('backgroundClearEvents'); };
 exports.preflight = function () { return call('backgroundPreflight'); };
 // iOS only. Empty session revokes recovery, including when no UI/service exists.
 exports.setSession = function (session) { return call('backgroundSetSession', session); };
+exports.setUrionBPHistory = function (options) { return call('backgroundSetUrionBPHistory', options); };
 exports.prepareAccessorySetup = function () { return call('backgroundPrepareAccessorySetup'); };
 exports.finishAccessorySetup = function () { return call('backgroundFinishAccessorySetup'); };

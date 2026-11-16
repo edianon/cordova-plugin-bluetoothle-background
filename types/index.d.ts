@@ -40,6 +40,19 @@ export interface Configuration {
 
 export interface Session { accountId: string; expiresAt: number; }
 
+export interface UrionBPHistoryUpload {
+    /** The armed Core Bluetooth UUID. Native code reads the watch serial. */
+    deviceId: string;
+    session: Session;
+    url: string;
+    headers: Record<string, string>;
+    device: string;
+    readingType: string;
+    /** Optional reading type for automatic Urion blood oxygen history. */
+    poReadingType?: string;
+    source: string;
+}
+
 export interface NotificationRule {
     id: string;
     match: { offset: number; bytes: number[]; mask?: number[] };
@@ -92,6 +105,8 @@ export function getStatus(): Promise<Status>;
 export function clearEvents(): Promise<Status>;
 /** iOS only. Clear on logout/account invalidation. Does not arm monitoring. */
 export function setSession(session?: Session): Promise<Status>;
+/** iOS only. Prepare authenticated BP history delivery for the armed Urion watch. */
+export function setUrionBPHistory(options: UrionBPHistoryUpload): Promise<Status>;
 /** iOS only. Disconnect and release the shared manager before accessory setup.
  * Host must hold its BLE lease and call finishAccessorySetup() after success or cancellation. */
 export function prepareAccessorySetup(): Promise<Status>;
