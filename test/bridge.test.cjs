@@ -18,13 +18,16 @@ test('all methods reuse the existing BluetoothLePlugin service', async () => {
     await bridge.preflight();
     await bridge.setSession();
     await bridge.setUrionBPHistory(configuration);
+    await bridge.setEmpecsGlucose(configuration);
+    await bridge.setEmpecsGlucose();
+    await bridge.syncEmpecsGlucoseCredential('synthetic-token');
     const session = { accountId: 'test', expiresAt: 4000000000 };
     await bridge.armUrionStepsTest(session);
     await bridge.prepareAccessorySetup();
     await bridge.finishAccessorySetup();
-    assert.deepEqual(calls.map(call => call.service), Array(12).fill('BluetoothLePlugin'));
-    assert.deepEqual(calls.map(call => call.method), ['backgroundConfigure', 'backgroundStart', 'backgroundStop', 'backgroundStop', 'backgroundGetStatus', 'backgroundClearEvents', 'backgroundPreflight', 'backgroundSetSession', 'backgroundSetUrionBPHistory', 'backgroundArmUrionStepsTest', 'backgroundPrepareAccessorySetup', 'backgroundFinishAccessorySetup']);
-    assert.deepEqual(calls.map(call => call.args), [[configuration], [{}], [{ disarm: true }], [{ disarm: false }], [{}], [{}], [{}], [{}], [configuration], [session], [{}], [{}]]);
+    assert.deepEqual(calls.map(call => call.service), Array(15).fill('BluetoothLePlugin'));
+    assert.deepEqual(calls.map(call => call.method), ['backgroundConfigure', 'backgroundStart', 'backgroundStop', 'backgroundStop', 'backgroundGetStatus', 'backgroundClearEvents', 'backgroundPreflight', 'backgroundSetSession', 'backgroundSetUrionBPHistory', 'backgroundSetEmpecsGlucose', 'backgroundSetEmpecsGlucose', 'backgroundSyncEmpecsGlucoseCredential', 'backgroundArmUrionStepsTest', 'backgroundPrepareAccessorySetup', 'backgroundFinishAccessorySetup']);
+    assert.deepEqual(calls.map(call => call.args), [[configuration], [{}], [{ disarm: true }], [{ disarm: false }], [{}], [{}], [{}], [{}], [configuration], [configuration], [{}], [{ token: 'synthetic-token' }], [session], [{}], [{}]]);
     delete global.cordova;
 });
 

@@ -88,6 +88,9 @@ module.exports = {
     public void onCharacteristicWrite(BluetoothGatt value,BluetoothGattCharacteristic characteristic,int status){} public void onCharacteristicChanged(BluetoothGatt value,BluetoothGattCharacteristic characteristic){} public void onCharacteristicChanged(BluetoothGatt value,BluetoothGattCharacteristic characteristic,byte[] bytes){} }
 `,
 'com/hme/bluetoothle/background/BLEBackgroundStore.java': `package com.hme.bluetoothle.background; import android.content.Context;
-    public final class BLEBackgroundStore { public static BLEBackgroundRecovery current; public static BLEBackgroundRecovery recovery(Context context) throws Exception {return current;} }
+    public final class BLEBackgroundStore { public static BLEBackgroundRecovery current; public static BLEBackgroundRecovery recovery(Context context) throws Exception {return current;}
+    public static org.json.JSONObject glucoseOptions;
+    public static org.json.JSONObject glucose(Context context){return BLEBackgroundGlucoseMonitor.valid(glucoseOptions);}
+    public static void saveGlucose(Context context,org.json.JSONObject options){glucoseOptions=options;} }
 `
 };

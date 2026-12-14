@@ -162,6 +162,24 @@ export function clearEvents(): Promise<Status>;
 export function setSession(session?: Session, notifications?: SessionNotifications): Promise<Status>;
 /** Prepare authenticated BP and optional PO/steps delivery for the armed Urion watch on iOS/Android. */
 export function setUrionBPHistory(options: UrionBPHistoryUpload): Promise<Status>;
+export interface EmpecsGlucoseConfiguration {
+    deviceId: string;
+    session: Session;
+    patientId: string;
+    url: string;
+    headers: Record<string, string>;
+    device: string;
+    readingType: string;
+    source: string;
+    notifyUpload: boolean;
+    notifyReceived: boolean;
+    /** Notify when the background meter connects or disconnects. Defaults to true. */
+    notifyConnection?: boolean;
+}
+/** Prepare EMPECS monitoring while visible. Omit options to revoke that configuration. */
+export function setEmpecsGlucose(options?: EmpecsGlucoseConfiguration): Promise<Status>;
+/** Retain a restored configuration only if its prepared authorization matches the signed-in credential. */
+export function syncEmpecsGlucoseCredential(token: string): Promise<Status>;
 /** iOS only. Test replacement once with the current session and configured steps.
  * delaySeconds counts from background entry. Zero or omitted runs at connection readiness.
  * iOS suspension can postpone the timer. A pending test can survive a background BLE relaunch. */

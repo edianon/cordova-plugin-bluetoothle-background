@@ -28,6 +28,8 @@ exports.setSession = function (session, notifications) {
         Object.assign({}, session, { localNotifications: notifications }) : session);
 };
 exports.setUrionBPHistory = function (options) { return call('backgroundSetUrionBPHistory', options); };
+exports.setEmpecsGlucose = function (options) { return call('backgroundSetEmpecsGlucose', options); };
+exports.syncEmpecsGlucoseCredential = function (token) { return call('backgroundSyncEmpecsGlucoseCredential', { token: token }); };
 exports.armUrionStepsTest = function (session, delaySeconds) {
     return call('backgroundArmUrionStepsTest', delaySeconds === undefined ? session : Object.assign({}, session, { delaySeconds: delaySeconds }));
 };

@@ -13,7 +13,9 @@ public final class BLEBackgroundRecoveryReceiver extends BroadcastReceiver {
         if (!context.getSystemService(UserManager.class).isUserUnlocked()) return;
         try {
             BLEBackgroundRecovery recovery = BLEBackgroundStore.recovery(context);
-            if (!recovery.active(System.currentTimeMillis() / 1000.0)) { recovery.revoke(); return; }
+            boolean watch = recovery.active(System.currentTimeMillis() / 1000.0);
+            if (!watch) recovery.revoke();
+            if (!watch && BLEBackgroundStore.glucose(context) == null) return;
             context.startForegroundService(new Intent(context, BLEBackgroundService.class).setAction(BLEBackgroundService.RECOVER));
         } catch (Exception error) {
             // OEM policy, restricted battery state, missing permission or secure storage can prevent recovery.

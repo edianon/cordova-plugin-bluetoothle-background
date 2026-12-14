@@ -1,4 +1,5 @@
 #import "BLEBackgroundPlugin.h"
+#import "BLEBackgroundGlucose.h"
 #import "BLEBackgroundBPHistory.h"
 #import "BLEBackgroundPOHistory.h"
 #import "BLEBackgroundSteps.h"
@@ -28,6 +29,25 @@ typedef NS_OPTIONS(NSUInteger, BLEHistoryKind) {
 @interface BLEBackgroundPlugin () <NSURLSessionTaskDelegate>
 @property(nonatomic) BOOL bgInitialized;
 @property(nonatomic) BLEBackgroundStore *bgStore;
+@property(nonatomic) BLEBackgroundStore *bgGlucoseStore;
+@property(nonatomic) NSDictionary *bgGlucoseOptions;
+@property(nonatomic) NSUUID *bgGlucoseID;
+@property(nonatomic) CBPeripheral *bgGlucosePeripheral;
+@property(nonatomic) CBCharacteristic *bgGlucoseMeasurement;
+@property(nonatomic) CBCharacteristic *bgGlucoseIdentity;
+@property(nonatomic) CBCharacteristic *bgGlucoseClock;
+@property(nonatomic) NSString *bgGlucoseSerial;
+@property(nonatomic) BOOL bgGlucoseConnected;
+@property(nonatomic) BOOL bgGlucoseDiscovering;
+@property(nonatomic) BOOL bgGlucoseClockDiscovered;
+@property(nonatomic) BOOL bgGlucoseClockAttempted;
+@property(nonatomic) BOOL bgGlucoseClockPending;
+@property(nonatomic) NSUInteger bgGlucoseConnectionRevision;
+@property(nonatomic) BOOL bgGlucoseReadingSerial;
+@property(nonatomic) BOOL bgGlucoseSubscribing;
+@property(nonatomic) NSMutableArray<NSData *> *bgGlucosePending;
+@property(nonatomic) NSMutableSet<NSURLSessionTask *> *bgGlucoseRequests;
+@property(nonatomic) BOOL bgWatchFailed;
 @property(nonatomic) NSMutableDictionary *bgSaved;
 @property(nonatomic) BOOL bgRestored;
 @property(nonatomic) NSMutableSet<CBPeripheral *> *bgRestoredToCancel;
@@ -192,13 +212,14 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     BOOL legacyHint = [identifiers containsObject:BGRestoreIdentifier];
     BOOL recover = plugin.bgArmed && plugin.bgProtocol &&
         [BLEBackgroundStore canRestore:plugin.bgSaved now:NSDate.date.timeIntervalSince1970];
+    BOOL recoverGlucose = [plugin bgGlucoseValid];
     [plugin bgRecord:@"native_startup" details:@{@"legacyBluetoothHint":@(legacyHint),
-        @"recoveryEnabled":@(recover), @"processId":@(NSProcessInfo.processInfo.processIdentifier)}];
+        @"recoveryEnabled":@(recover), @"glucoseRecoveryEnabled":@(recoverGlucose), @"processId":@(NSProcessInfo.processInfo.processIdentifier)}];
     // Scene-based apps receive nil launch options. Recreate the SAME central
     // from valid saved intent on every launch, before any WebView is required.
     // Disarmed/pending accessory migration must not initialize a global manager.
-    if (plugin.bgAccessorySetup || (!recover && !legacyHint)) return;
-    plugin.bgRecoveringAtLaunch = recover && UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
+    if (plugin.bgAccessorySetup || (!recover && !recoverGlucose && !legacyHint)) return;
+    plugin.bgRecoveringAtLaunch = (recover || recoverGlucose) && UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
     if (plugin.bgRecoveringAtLaunch) {
         plugin.bgOwnsBluetooth = YES;
         plugin.bgRunning = YES;
@@ -223,6 +244,13 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     self.bgInitialized = YES;
     [super pluginInitialize];
     self.bgStore = [BLEBackgroundStore new];
+    self.bgGlucoseStore = [[BLEBackgroundStore alloc] initWithRecord:@"empecs-glucose-v1"];
+    self.bgGlucosePending = [NSMutableArray array];
+    self.bgGlucoseRequests = [NSMutableSet set];
+    if (BGStateRestorationEnabled()) {
+        NSDictionary *glucose = [self.bgGlucoseStore load:nil][@"configuration"];
+        if ([self bgValidGlucoseOptions:glucose]) [self bgInstallGlucoseOptions:glucose];
+    }
     NSError *recoveryError;
     self.bgSaved = [[self.bgStore load:&recoveryError] mutableCopy] ?: [NSMutableDictionary dictionary];
     self.bgDisconnecting = [NSMutableSet set];
@@ -526,7 +554,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         for (NSURLSessionTask *task in self.bgRequests.copy) [task cancel];
         [self.bgStore invalidate:&error];
         self.bgSaved = [NSMutableDictionary dictionary];
-        [self bgEnterForeground];
+        [self bgFailWatchConnection];
         self.bgProtocol = nil;
     }
     if (valid) {
@@ -537,7 +565,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
             ![BLEBackgroundStore canRestore:self.bgSaved now:NSDate.date.timeIntervalSince1970]) {
             self.bgArmed = NO;
             self.bgSaved[@"armed"] = @NO;
-            [self bgEnterForeground];
+            [self bgFailWatchConnection];
         }
         if (!error) [self.bgStore save:self.bgSaved error:&error];
     }
@@ -683,18 +711,319 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     [self.bgManagerCallbacks removeAllObjects];
 }
 
+- (BOOL)bgValidGlucoseOptions:(NSDictionary *)options {
+    if (![options isKindOfClass:NSDictionary.class]) return NO;
+    for (NSString *key in @[@"deviceId", @"patientId", @"url", @"device", @"readingType", @"source"]) {
+        if (![options[key] isKindOfClass:NSString.class] || ![options[key] length]) return NO;
+    }
+    NSURL *url = [NSURL URLWithString:options[@"url"]];
+    if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password ||
+        ![[NSUUID alloc] initWithUUIDString:options[@"deviceId"]]) return NO;
+    NSDictionary *session = options[@"session"], *headers = options[@"headers"];
+    if (![session isKindOfClass:NSDictionary.class] || ![session[@"accountId"] isKindOfClass:NSString.class] ||
+        ![session[@"accountId"] length] || ![session[@"expiresAt"] isKindOfClass:NSNumber.class] ||
+        !isfinite([session[@"expiresAt"] doubleValue]) || [session[@"expiresAt"] doubleValue] <= NSDate.date.timeIntervalSince1970 ||
+        ![headers isKindOfClass:NSDictionary.class]) return NO;
+    BOOL authenticated = NO;
+    for (NSString *key in headers) {
+        if (![headers[key] isKindOfClass:NSString.class] || [headers[key] rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return NO;
+        if ([key.lowercaseString isEqual:@"x-auth-token"] && [headers[key] length]) authenticated = YES;
+    }
+    return authenticated;
+}
+
+- (BOOL)bgGlucoseValid {
+    return self.bgGlucoseOptions && [self.bgGlucoseOptions[@"session"][@"expiresAt"] doubleValue] > NSDate.date.timeIntervalSince1970;
+}
+
+- (void)bgInstallGlucoseOptions:(NSDictionary *)options {
+    self.bgGlucoseOptions = options;
+    self.bgGlucoseID = [[NSUUID alloc] initWithUUIDString:options[@"deviceId"]];
+    NSTimeInterval remaining = [options[@"session"][@"expiresAt"] doubleValue] - NSDate.date.timeIntervalSince1970;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MIN(remaining, 86400) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.bgGlucoseOptions != options) return;
+        if ([self bgGlucoseValid]) [self bgInstallGlucoseOptions:options];
+        else [self bgClearGlucose];
+    });
+}
+
+- (void)bgClearGlucose {
+    BOOL configured = self.bgGlucoseOptions != nil;
+    self.bgGlucoseOptions = nil;
+    for (NSURLSessionTask *task in self.bgGlucoseRequests.copy) [task cancel];
+    if (self.bgRunning && (!self.bgArmed || self.bgWatchFailed)) [self bgEnterForeground];
+    else [self bgDisconnectGlucose];
+    if (![self.bgGlucoseStore invalidate:nil]) [self bgRecord:@"glucose_recovery_clear_failed" details:@{}];
+    else if (configured) [self bgRecord:@"glucose_configuration_cleared" details:@{}];
+}
+
+- (void)backgroundSyncEmpecsGlucoseCredential:(CDVInvokedUrlCommand *)command {
+    NSDictionary *options = [command argumentAtIndex:0 withDefault:@{} andClass:NSDictionary.class];
+    NSString *token = options[@"token"];
+    NSDictionary *headers = self.bgGlucoseOptions[@"headers"];
+    if (self.bgGlucoseOptions) {
+        BOOL matches = NO;
+        if ([token isKindOfClass:NSString.class] && token.length) {
+            for (NSString *key in headers) {
+                if ([key.lowercaseString isEqual:@"x-auth-token"] && [token isEqual:headers[key]]) { matches = YES; break; }
+            }
+        }
+        if (!matches) [self bgClearGlucose];
+    }
+    [self bgReply:command error:nil];
+}
+
+- (void)backgroundSetEmpecsGlucose:(CDVInvokedUrlCommand *)command {
+    NSDictionary *options = [command argumentAtIndex:0 withDefault:@{} andClass:NSDictionary.class];
+    if (!options.count) {
+        [self bgClearGlucose]; [self bgReply:command error:nil]; return;
+    }
+    if (![self bgAvailable] || UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        self.bgOwnsBluetooth || centralManager.state != CBManagerStatePoweredOn || ![self bgValidGlucoseOptions:options] ||
+        [self.bgDeviceID isEqual:[[NSUUID alloc] initWithUUIDString:options[@"deviceId"]]]) {
+        [self bgReply:command error:@"Prepare EMPECS with valid credentials and Bluetooth ready in the foreground."]; return;
+    }
+    if ([self.bgGlucoseOptions isEqual:options]) { [self bgReply:command error:nil]; return; }
+    [self bgClearGlucose];
+    NSError *error;
+    if (BGStateRestorationEnabled() && ![self.bgGlucoseStore save:@{@"configuration":options} error:&error]) {
+        [self bgReply:command error:error.localizedDescription ?: @"Could not save EMPECS background configuration."]; return;
+    }
+    [self bgInstallGlucoseOptions:options];
+    [self bgRecord:@"glucose_armed" details:@{}];
+    [self bgReply:command error:nil];
+}
+
+- (void)bgFailWatchConnection {
+    if (![self bgGlucoseValid]) { [self bgEnterForeground]; return; }
+    self.bgWatchFailed = YES;
+    if (self.bgPeripheral) [centralManager cancelPeripheralConnection:self.bgPeripheral];
+}
+
+- (void)bgConnectGlucose {
+    if (!self.bgRunning || ![self bgGlucoseValid] || self.bgDisconnecting.count || centralManager.state != CBManagerStatePoweredOn) return;
+    if (!self.bgGlucosePeripheral) {
+        self.bgGlucosePeripheral = [centralManager retrievePeripheralsWithIdentifiers:@[self.bgGlucoseID]].firstObject;
+        if (!self.bgGlucosePeripheral) { [self bgRecord:@"glucose_device_not_cached" details:@{}]; return; }
+        self.bgGlucosePeripheral.delegate = self;
+    }
+    if (self.bgGlucosePeripheral.state == CBPeripheralStateConnected) [self bgResumeGlucose:self.bgGlucosePeripheral];
+    else if (self.bgGlucosePeripheral.state == CBPeripheralStateDisconnected) [centralManager connectPeripheral:self.bgGlucosePeripheral options:nil];
+}
+
+- (void)bgUpdateGlucoseConnection:(BOOL)connected {
+    if (self.bgGlucoseConnected == connected) return;
+    self.bgGlucoseConnected = connected;
+    if (self.bgRunning) [self bgRecord:connected ? @"glucose_connected" : @"glucose_disconnected" details:@{}];
+    if (!self.bgRunning || ![self bgGlucoseValid] || [self.bgGlucoseOptions[@"notifyConnection"] isEqual:@NO] ||
+        ![self bgCanPostBackgroundNotification]) return;
+    NSString *title = connected ? @"Glucose meter connected" : @"Glucose meter disconnected";
+    NSString *body = connected ? @"EMPECS is connected over Bluetooth." : @"The EMPECS Bluetooth connection ended.";
+    [self bgPostLocalNotification:@{@"title":title, @"body":body} identifier:NSUUID.UUID.UUIDString];
+}
+
+- (void)bgResetGlucoseConnection {
+    [self bgUpdateGlucoseConnection:NO];
+    self.bgGlucoseConnectionRevision++;
+    self.bgGlucosePeripheral = nil;
+    self.bgGlucoseMeasurement = nil;
+    self.bgGlucoseIdentity = nil;
+    self.bgGlucoseClock = nil;
+    self.bgGlucoseSerial = nil;
+    self.bgGlucoseDiscovering = NO;
+    self.bgGlucoseClockDiscovered = NO;
+    self.bgGlucoseClockAttempted = NO;
+    self.bgGlucoseClockPending = NO;
+    self.bgGlucoseReadingSerial = NO;
+    self.bgGlucoseSubscribing = NO;
+    [self.bgGlucosePending removeAllObjects];
+}
+
+- (void)bgDisconnectGlucose {
+    CBPeripheral *peripheral = self.bgGlucosePeripheral;
+    if (!peripheral) return;
+    if (peripheral.state == CBPeripheralStateDisconnected) [self bgResetGlucoseConnection];
+    else if (centralManager.state == CBManagerStatePoweredOn) [centralManager cancelPeripheralConnection:peripheral];
+    else { [self.bgRestoredToCancel addObject:peripheral]; [self bgResetGlucoseConnection]; }
+}
+
+- (void)bgGlucoseDisconnected {
+    [self bgResetGlucoseConnection];
+    if (!self.bgRunning) { if (!self.bgPeripheral && !self.bgDisconnecting.count) [self bgFinishStop]; return; }
+    if (![self bgGlucoseValid]) {
+        if ((!self.bgArmed || self.bgWatchFailed) && self.bgOwnsBluetooth) [self bgEnterForeground];
+        return;
+    }
+    NSDictionary *options = self.bgGlucoseOptions;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self.bgGlucoseOptions == options) [self bgConnectGlucose];
+    });
+}
+
+- (void)bgBindGlucoseCharacteristics:(CBPeripheral *)peripheral {
+    for (CBService *service in peripheral.services) for (CBCharacteristic *characteristic in service.characteristics) {
+        if ([service.UUID isEqual:[CBUUID UUIDWithString:@"1808"]] && [characteristic.UUID isEqual:[CBUUID UUIDWithString:@"2A18"]])
+            self.bgGlucoseMeasurement = characteristic;
+        if ([service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]] && [characteristic.UUID isEqual:[CBUUID UUIDWithString:@"2A25"]])
+            self.bgGlucoseIdentity = characteristic;
+        if ([service.UUID isEqual:[CBUUID UUIDWithString:@"1808"]] && [characteristic.UUID isEqual:[CBUUID UUIDWithString:@"2A08"]]) {
+            self.bgGlucoseClock = characteristic;
+            self.bgGlucoseClockDiscovered = YES;
+        }
+    }
+}
+
+- (void)bgResumeGlucose:(CBPeripheral *)peripheral {
+    if (!self.bgRunning || ![self bgGlucoseValid]) { [self bgDisconnectGlucose]; return; }
+    [self bgUpdateGlucoseConnection:YES];
+    [self bgBindGlucoseCharacteristics:peripheral];
+    if (!self.bgGlucoseMeasurement || !self.bgGlucoseIdentity || !self.bgGlucoseClockDiscovered) {
+        if (!self.bgGlucoseDiscovering) {
+            self.bgGlucoseDiscovering = YES;
+            [peripheral discoverServices:@[[CBUUID UUIDWithString:@"1808"], [CBUUID UUIDWithString:@"180A"]]];
+            NSUInteger revision = self.bgGlucoseConnectionRevision;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (self.bgRunning && self.bgGlucoseConnectionRevision == revision && (!self.bgGlucoseSerial || !self.bgGlucoseMeasurement.isNotifying))
+                    [self bgDisconnectGlucose];
+            });
+        }
+        return;
+    }
+    [self bgStartGlucoseSubscription];
+}
+
+- (void)bgDiscoverGlucoseCharacteristics:(CBPeripheral *)peripheral error:(NSError *)error {
+    if (!self.bgRunning || ![self bgGlucoseValid]) return;
+    CBService *measurement, *identity;
+    for (CBService *service in peripheral.services) {
+        if ([service.UUID isEqual:[CBUUID UUIDWithString:@"1808"]]) measurement = service;
+        if ([service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]]) identity = service;
+    }
+    if (error || !measurement || !identity) { [self bgDisconnectGlucose]; return; }
+    if (!self.bgGlucoseMeasurement || !self.bgGlucoseClockDiscovered) {
+        [peripheral discoverCharacteristics:@[[CBUUID UUIDWithString:@"2A18"], [CBUUID UUIDWithString:@"2A08"]] forService:measurement];
+    }
+    if (!self.bgGlucoseIdentity) [peripheral discoverCharacteristics:@[[CBUUID UUIDWithString:@"2A25"]] forService:identity];
+}
+
+- (void)bgGlucoseCharacteristics:(CBService *)service error:(NSError *)error {
+    if (!self.bgRunning || ![self bgGlucoseValid]) return;
+    [self bgBindGlucoseCharacteristics:self.bgGlucosePeripheral];
+    if ([service.UUID isEqual:[CBUUID UUIDWithString:@"1808"]]) self.bgGlucoseClockDiscovered = YES;
+    if (([service.UUID isEqual:[CBUUID UUIDWithString:@"1808"]] && !self.bgGlucoseMeasurement) ||
+        ([service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]] && !self.bgGlucoseIdentity)) { [self bgDisconnectGlucose]; return; }
+    [self bgStartGlucoseSubscription];
+}
+
+- (void)bgStartGlucoseSubscription {
+    if (!self.bgRunning || ![self bgGlucoseValid] || !self.bgGlucoseClockDiscovered || self.bgGlucoseClockPending) return;
+    CBCharacteristic *measurement = self.bgGlucoseMeasurement;
+    if (measurement && !(measurement.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate))) {
+        [self bgDisconnectGlucose]; return;
+    }
+    if (!self.bgGlucoseClockAttempted) {
+        self.bgGlucoseClockAttempted = YES;
+        if (self.bgGlucoseClock.properties & CBCharacteristicPropertyWrite) {
+            self.bgGlucoseClockPending = YES;
+            NSData *clock = BLEGlucoseClockPacket(NSDate.date, NSTimeZone.localTimeZone);
+            [self.bgGlucosePeripheral writeValue:clock forCharacteristic:self.bgGlucoseClock type:CBCharacteristicWriteWithResponse];
+            NSUInteger revision = self.bgGlucoseConnectionRevision;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (self.bgGlucoseConnectionRevision == revision && self.bgGlucoseClockPending) [self bgFinishGlucoseClock:NO];
+            });
+            return;
+        }
+        [self bgRecord:@"glucose_clock_not_writable" details:@{}];
+    }
+    if (measurement && !measurement.isNotifying && !self.bgGlucoseSubscribing) {
+        self.bgGlucoseSubscribing = YES;
+        [self.bgGlucosePeripheral setNotifyValue:YES forCharacteristic:measurement];
+    }
+    if (self.bgGlucoseIdentity && !self.bgGlucoseSerial && !self.bgGlucoseReadingSerial) {
+        self.bgGlucoseReadingSerial = YES;
+        [self.bgGlucosePeripheral readValueForCharacteristic:self.bgGlucoseIdentity];
+    }
+}
+
+- (void)bgFinishGlucoseClock:(BOOL)success {
+    self.bgGlucoseClockPending = NO;
+    [self bgRecord:success ? @"glucose_clock_set" : @"glucose_clock_write_failed" details:@{}];
+    [self bgStartGlucoseSubscription];
+}
+
+- (void)bgGlucoseValue:(CBCharacteristic *)characteristic error:(NSError *)error {
+    if (!self.bgRunning || ![self bgGlucoseValid]) return;
+    if (characteristic == self.bgGlucoseIdentity && self.bgGlucoseReadingSerial) {
+        self.bgGlucoseReadingSerial = NO;
+        self.bgGlucoseSerial = error ? nil : BLEGlucoseSerial(characteristic.value);
+        if (!self.bgGlucoseSerial) {
+            [self bgRecord:@"glucose_serial_unavailable" details:@{}]; [self bgDisconnectGlucose]; return;
+        }
+        for (NSData *packet in self.bgGlucosePending.copy) [self bgUploadGlucosePacket:packet];
+        [self.bgGlucosePending removeAllObjects];
+    } else if (characteristic == self.bgGlucoseMeasurement && !error && characteristic.value.length >= 15) {
+        if (self.bgGlucoseSerial) [self bgUploadGlucosePacket:characteristic.value];
+        else if (self.bgGlucosePending.count < 4) [self.bgGlucosePending addObject:characteristic.value.copy];
+    }
+}
+
+- (void)bgUploadGlucosePacket:(NSData *)packet {
+    NSDictionary *options = self.bgGlucoseOptions;
+    NSDictionary *reading = BLEGlucoseReading(packet, self.bgGlucoseSerial, options, NSTimeZone.localTimeZone);
+    if (!reading) return;
+    [self bgRecord:@"glucose_received" details:@{}];
+    if ([options[@"notifyReceived"] boolValue] && [self bgCanPostBackgroundNotification])
+        [self bgPostLocalNotification:@{@"title":@"Glucose reading received", @"body":@"EMPECS sent a live reading."}
+            identifier:NSUUID.UUID.UUIDString];
+    if (self.bgGlucoseRequests.count >= 4) { [self bgRecord:@"glucose_upload_busy" details:@{}]; return; }
+    NSMutableURLRequest *request = [BLEBackgroundReporting requestForIncident:@{} reporting:@{@"url":options[@"url"],
+        @"headers":options[@"headers"], @"body":@{@"readings":@[reading]}} sentAt:@"" appState:@"" error:nil];
+    if (!request) return;
+    __block UIBackgroundTaskIdentifier allowance = UIBackgroundTaskInvalid;
+    __block NSURLSessionDataTask *task;
+    task = [self.bgSession dataTaskWithRequest:request completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.bgGlucoseRequests removeObject:task];
+            if (allowance != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:allowance]; allowance = UIBackgroundTaskInvalid; }
+            if (self.bgGlucoseOptions != options || ![self bgGlucoseValid]) return;
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            BLEGlucoseDelivery result = error ? BLEGlucoseDeliveryFailed : BLEGlucoseUploadResult(status, body);
+            if (result == BLEGlucoseDeliveryFailed && (status == 401 || status == 403)) [self bgClearGlucose];
+            if (result == BLEGlucoseDeliveryFailed) {
+                [self bgRecord:@"glucose_upload_failed" details:@{@"status":@(status), @"reason":error ? @"transport" : BLEGlucoseRejectionCode(body)}];
+            } else {
+                [self bgRecord:result == BLEGlucoseDeliveryDuplicate ? @"glucose_upload_duplicate" : @"glucose_uploaded" details:@{@"status":@(status)}];
+            }
+            if (result == BLEGlucoseDeliverySaved && [options[@"notifyUpload"] boolValue] && [self bgCanPostBackgroundNotification])
+                [self bgPostLocalNotification:@{@"title":@"Glucose reading uploaded", @"body":@"A new glucose reading has been uploaded."}
+                    identifier:NSUUID.UUID.UUIDString];
+        });
+    }];
+    [self.bgGlucoseRequests addObject:task];
+    allowance = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Background glucose upload" expirationHandler:^{
+        [task cancel];
+        if (allowance != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:allowance]; allowance = UIBackgroundTaskInvalid; }
+    }];
+    [task resume];
+}
+
 - (void)bgEnterBackground {
-    if (!self.bgArmed || UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) return;
+    BOOL glucose = [self bgGlucoseValid];
+    if ((!self.bgArmed && !glucose) || UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) return;
     if (self.bgOwnsBluetooth) {
         // A restored subscription may have arrived while the app was inactive.
         [self bgQueueArmedStepsTest];
         if (self.bgStepsTestRunning) [self bgRunPendingHistory];
         return;
     }
-    if (![self bgRecoveryValid]) { self.bgArmed = NO; [self bgRecord:@"recovery_expired" details:@{}]; return; }
+    if (self.bgArmed && ![self bgRecoveryValid]) {
+        self.bgArmed = NO; [self bgRecord:@"recovery_expired" details:@{}];
+        if (!glucose) return;
+    }
     self.bgOwnsBluetooth = YES;
     self.bgRunning = YES;
     self.bgConnectionFailures = 0;
+    self.bgWatchFailed = NO;
     [self bgRecord:@"background_handoff_started" details:@{}];
     if (self.bgStepsTestArmed) [self bgSaveStepsTestForRelaunch];
     self.bgBackgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Configured BLE background handoff" expirationHandler:^{
@@ -723,15 +1052,19 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 }
 
 - (void)bgConnect {
-    if (!self.bgRunning || !self.bgArmed || ![self bgRecoveryValid] || (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground && !self.bgRecoveringAtLaunch)) {
+    BOOL watch = self.bgArmed && !self.bgWatchFailed && [self bgRecoveryValid];
+    if (!self.bgRunning || (!watch && ![self bgGlucoseValid]) ||
+        (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground && !self.bgRecoveringAtLaunch)) {
         [self bgFinishStop]; return;
     }
     if (centralManager.state != CBManagerStatePoweredOn) {
         [self bgRecord:@"bluetooth_unavailable" details:@{}]; [self bgEndHandoffTime]; return;
     }
+    [self bgConnectGlucose];
+    if (!watch || self.bgPeripheral) { [self bgEndHandoffTime]; return; }
     NSArray *peripherals = [centralManager retrievePeripheralsWithIdentifiers:@[self.bgDeviceID]];
     if (peripherals.count == 0) {
-        [self bgRecord:@"device_not_cached" details:@{}]; [self bgEnterForeground]; return;
+        [self bgRecord:@"device_not_cached" details:@{}]; [self bgFailWatchConnection]; return;
     }
     self.bgPeripheral = peripherals.firstObject;
     self.bgPeripheral.delegate = self;
@@ -746,6 +1079,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 - (void)bgEnterForeground {
     self.bgRecoveringAtLaunch = NO;
     self.bgRunning = NO;
+    [self bgDisconnectGlucose];
     self.bgDiscoveryStage = 0;
     self.bgSubscriptionPending = NO;
     self.bgNotifyCharacteristic = nil;
@@ -768,6 +1102,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 }
 
 - (void)bgFinishStop {
+    if (self.bgGlucosePeripheral) return;
     BOOL wasOwner = self.bgOwnsBluetooth;
     self.bgOwnsBluetooth = self.bgAccessorySetup;
     self.bgRunning = NO;
@@ -1711,6 +2046,8 @@ BG_GUARD(rssi)
     BOOL recover = self.bgArmed && self.bgProtocol && [self bgRecoveryValid] &&
         (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground ||
             self.bgRecoveringAtLaunch || self.bgOwnsBluetooth);
+    BOOL recoverGlucose = [self bgGlucoseValid] && (self.bgRecoveringAtLaunch ||
+        UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
     for (CBPeripheral *peripheral in state[CBCentralManagerRestoredStatePeripheralsKey]) {
         peripheral.delegate = self;
         if (recover && [peripheral.identifier isEqual:self.bgDeviceID] && !self.bgPeripheral) {
@@ -1720,14 +2057,20 @@ BG_GUARD(rssi)
             // Bind cached characteristic objects before returning: value callbacks
             // may arrive before the next powered-on callback or JavaScript startup.
             [self bgBindCharacteristics];
+        } else if (recoverGlucose && [peripheral.identifier isEqual:self.bgGlucoseID] && !self.bgGlucosePeripheral) {
+            self.bgGlucosePeripheral = peripheral;
+            self.bgOwnsBluetooth = YES;
+            self.bgRunning = YES;
+            [self bgBindGlucoseCharacteristics:peripheral];
         } else if (peripheral.state != CBPeripheralStateDisconnected) [self.bgRestoredToCancel addObject:peripheral];
     }
     [self bgCancelRestoredWork:central];
-    [self bgRecord:@"state_restored" details:@{@"matchedAccessory":@(self.bgPeripheral != nil)}];
-    if (recover) {
+    [self bgRecord:@"state_restored" details:@{@"matchedAccessory":@(self.bgPeripheral != nil), @"matchedGlucose":@(self.bgGlucosePeripheral != nil)}];
+    if (recover || recoverGlucose) {
         self.bgOwnsBluetooth = YES; self.bgRunning = YES;
         if (central.state == CBManagerStatePoweredOn) {
-            if (self.bgPeripheral) [self bgResumePeripheral]; else [self bgConnect];
+            if (self.bgPeripheral) { [self bgConnectGlucose]; [self bgResumePeripheral]; }
+            else [self bgConnect];
         }
     }
 }
@@ -1816,7 +2159,7 @@ BG_GUARD(rssi)
 }
 
 - (void)bgResumePeripheral {
-    if (!self.bgRunning || ![self bgRecoveryValid]) { [self bgEnterForeground]; return; }
+    if (!self.bgRunning || ![self bgRecoveryValid]) { [self bgFailWatchConnection]; return; }
     CBPeripheral *peripheral = self.bgPeripheral;
     peripheral.delegate = self;
     if (peripheral.state == CBPeripheralStateDisconnected) { [centralManager connectPeripheral:peripheral options:nil]; return; }
@@ -1828,7 +2171,7 @@ BG_GUARD(rssi)
         [peripheral discoverServices:@[[CBUUID UUIDWithString:self.bgProtocol.configuration[@"serviceUuid"]]]]; return;
     }
     if (!(self.bgNotifyCharacteristic.properties & CBCharacteristicPropertyNotify) || !(self.bgWriteCharacteristic.properties & CBCharacteristicPropertyWrite)) {
-        [self bgRecord:@"gatt_failed" details:@{}]; [self bgEnterForeground]; return;
+        [self bgRecord:@"gatt_failed" details:@{}]; [self bgFailWatchConnection]; return;
     }
     [self bgEnableNotifications];
 }
@@ -1873,9 +2216,10 @@ BG_GUARD(rssi)
         }];
     }
     if (self.bgRunning && central.state == CBManagerStatePoweredOn && self.bgDisconnecting.count == 0) {
+        [self bgConnectGlucose];
         if (!self.bgPeripheral) [self bgConnect];
-        else if (self.bgPeripheral.state == CBPeripheralStateConnected) [self bgResumePeripheral];
-        else if (self.bgPeripheral.state == CBPeripheralStateDisconnected) [central connectPeripheral:self.bgPeripheral options:nil];
+        else if (!self.bgWatchFailed && self.bgPeripheral.state == CBPeripheralStateConnected) [self bgResumePeripheral];
+        else if (!self.bgWatchFailed && self.bgPeripheral.state == CBPeripheralStateDisconnected) [central connectPeripheral:self.bgPeripheral options:nil];
     }
     if (self.bgOwnsBluetooth && central.state != CBManagerStatePoweredOn) {
         [self bgRecord:@"bluetooth_unavailable" details:@{}];
@@ -1891,6 +2235,7 @@ BG_GUARD(rssi)
         if (central.state == CBManagerStatePoweredOff || central.state == CBManagerStateResetting ||
             central.state == CBManagerStateUnauthorized || central.state == CBManagerStateUnsupported) {
             self.bgPeripheral = nil;
+            [self bgResetGlucoseConnection];
             [self.bgDisconnecting removeAllObjects];
             [self bgEndHandoffTime];
             if (!self.bgRunning) [self bgFinishStop];
@@ -1899,8 +2244,9 @@ BG_GUARD(rssi)
 }
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
+    if (peripheral == self.bgGlucosePeripheral) { [self bgResumeGlucose:peripheral]; return; }
     if (peripheral == self.bgPeripheral && self.bgOwnsBluetooth) {
-        if (!self.bgRunning) { [central cancelPeripheralConnection:peripheral]; return; }
+        if (!self.bgRunning || self.bgWatchFailed) { [central cancelPeripheralConnection:peripheral]; return; }
         [self bgRecord:@"device_connected" details:@{}];
         [self bgResumePeripheral];
         return;
@@ -1910,10 +2256,12 @@ BG_GUARD(rssi)
 }
 
 - (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseDisconnected]; return; }
     if (peripheral == self.bgPeripheral && self.bgOwnsBluetooth) {
         self.bgConnectionFailures++;
         if (self.bgConnectionFailures >= [self.bgProtocol.configuration[@"maxConnectionFailures"] ?: @3 unsignedIntegerValue]) {
-            self.bgRunning = NO;
+            self.bgWatchFailed = YES;
+            if (![self bgGlucoseValid]) self.bgRunning = NO;
             [self bgRecord:@"connection_retry_limit" details:@{}];
         }
     }
@@ -1923,6 +2271,7 @@ BG_GUARD(rssi)
 }
 
 - (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseDisconnected]; return; }
     if (peripheral == self.bgPeripheral && self.bgOwnsBluetooth) {
         [self bgRecord:@"device_disconnected" details:error ? @{@"error":error.localizedDescription} : @{}];
         self.bgDiscoveryStage = 0;
@@ -1946,8 +2295,9 @@ BG_GUARD(rssi)
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) { [self bgDiscoverGlucoseCharacteristics:peripheral error:error]; return; }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didDiscoverServices:error]; return; }
-    if (!self.bgRunning) return;
+    if (!self.bgRunning || self.bgWatchFailed) return;
     if (self.bgHistoryIdentityStage == BLEBPIdentityService) {
         CBService *service = [self bgHistoryIdentityService];
         if (!error && service) [self bgDiscoverHistoryIdentity:service];
@@ -1963,12 +2313,13 @@ BG_GUARD(rssi)
         }
     }
     [self bgRecord:@"gatt_failed" details:@{@"error":error.localizedDescription ?: @"Configured service missing"}];
-    [self bgEnterForeground];
+    [self bgFailWatchConnection];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseCharacteristics:service error:error]; return; }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didDiscoverCharacteristicsForService:service error:error]; return; }
-    if (!self.bgRunning) return;
+    if (!self.bgRunning || self.bgWatchFailed) return;
     if (self.bgHistoryIdentityStage == BLEBPIdentityCharacteristic && [service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]]) {
         if (error || ![self bgReadHistoryIdentity:service]) [self bgHistoryGATTFailed];
         return;
@@ -1980,26 +2331,33 @@ BG_GUARD(rssi)
     }
     if (error || !(self.bgNotifyCharacteristic.properties & CBCharacteristicPropertyNotify) || !(self.bgWriteCharacteristic.properties & CBCharacteristicPropertyWrite)) {
         [self bgRecord:@"gatt_failed" details:@{@"error":error.localizedDescription ?: @"Configured notify/write characteristics missing"}];
-        [self bgEnterForeground]; return;
+        [self bgFailWatchConnection]; return;
     }
     self.bgDiscoveryStage = 0;
     [self bgEnableNotifications];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) {
+        self.bgGlucoseSubscribing = NO;
+        if (error || !characteristic.isNotifying) [self bgDisconnectGlucose];
+        else [self bgRecord:@"glucose_notifications_enabled" details:@{}];
+        return;
+    }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didUpdateNotificationStateForCharacteristic:characteristic error:error]; return; }
-    if (!self.bgRunning || characteristic != self.bgNotifyCharacteristic) return;
+    if (!self.bgRunning || self.bgWatchFailed || characteristic != self.bgNotifyCharacteristic) return;
     self.bgSubscriptionPending = NO;
     [self bgRecord:(!error && characteristic.isNotifying) ? @"notifications_enabled" : @"notifications_failed" details:error ? @{@"error":error.localizedDescription} : @{}];
     if (!error && characteristic.isNotifying) {
         self.bgConnectionFailures = 0;
         [self bgStartInitialHistory];
-    } else [self bgEnterForeground];
+    } else [self bgFailWatchConnection];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseValue:characteristic error:error]; return; }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didUpdateValueForCharacteristic:characteristic error:error]; return; }
-    if (!self.bgRunning) return;
+    if (!self.bgRunning || self.bgWatchFailed) return;
     if (self.bgHistoryIdentityStage == BLEBPIdentityRead && characteristic == self.bgHistoryIdentityCharacteristic) {
         self.bgHistorySerial = error ? nil : [BLEBackgroundBPHistory serialFromSystemID:characteristic.value];
         if (!self.bgHistorySerial) { [self bgHistoryGATTFailed]; return; }
@@ -2011,13 +2369,17 @@ BG_GUARD(rssi)
     if (error || characteristic != self.bgNotifyCharacteristic || !characteristic.isNotifying) return;
     if (![self bgRecoveryValid]) {
         self.bgArmed = NO; [self.bgStore invalidate:nil];
-        [self bgRecord:@"recovery_expired" details:@{}]; [self bgEnterForeground]; return;
+        [self bgRecord:@"recovery_expired" details:@{}]; [self bgFailWatchConnection]; return;
     }
     NSDictionary *context = @{@"receivedAt":[NSISO8601DateFormatter.new stringFromDate:NSDate.date], @"receivedAppState":[self bgAppState], @"deviceId":self.bgDeviceID.UUIDString};
     [self.bgProtocol receiveData:characteristic.value atTime:NSProcessInfo.processInfo.systemUptime context:context];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didWriteValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
+    if (peripheral == self.bgGlucosePeripheral) {
+        if (self.bgRunning && self.bgGlucoseClockPending && characteristic == self.bgGlucoseClock) [self bgFinishGlucoseClock:error == nil];
+        return;
+    }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didWriteValueForCharacteristic:characteristic error:error]; return; }
     if (characteristic == self.bgWriteCharacteristic) [self bgCompleteWrite:error];
 }

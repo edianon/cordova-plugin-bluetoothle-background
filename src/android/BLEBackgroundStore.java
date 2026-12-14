@@ -92,4 +92,23 @@ public final class BLEBackgroundStore implements BLEBackgroundRecovery.Storage {
     }
     @Override public JSONObject loadCursors() throws Exception { return read("cursors"); }
     @Override public void saveCursors(JSONObject cursors) throws Exception { write("cursors", cursors); }
+
+    static JSONObject glucose(Context context) throws Exception {
+        BLEBackgroundStore store = new BLEBackgroundStore(context);
+        if (store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).getBoolean("glucoseBlocked", true)) return null;
+        return BLEBackgroundGlucoseMonitor.valid(store.read("empecs-glucose"));
+    }
+
+    static void saveGlucose(Context context, JSONObject options) throws Exception {
+        BLEBackgroundStore store = new BLEBackgroundStore(context);
+        if (options == null) {
+            boolean blocked = store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean("glucoseBlocked", true).commit();
+            new AtomicFile(new File(store.directory, "empecs-glucose")).delete();
+            if (!blocked) throw new IOException("Could not persist EMPECS recovery revocation.");
+        } else {
+            store.write("empecs-glucose", options);
+            if (!store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean("glucoseBlocked", false).commit())
+                throw new IOException("Could not enable EMPECS recovery storage.");
+        }
+    }
 }

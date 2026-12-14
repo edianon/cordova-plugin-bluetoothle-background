@@ -27,6 +27,7 @@ public final class BLEBackgroundService extends Service {
     static BLEBackgroundService instance;
     public boolean restored;
     private BLEBackgroundRecovery recovery;
+    private BLEBackgroundGlucoseMonitor glucose;
     private BLEBackgroundHistory history;
     private BluetoothGattCharacteristic identityCharacteristic;
     private BLEBackgroundProtocol.Done identityCompletion;
@@ -49,6 +50,7 @@ public final class BLEBackgroundService extends Service {
         new ArrayBlockingQueue<>(32), new ThreadPoolExecutor.DiscardPolicy());
     private final Set<HttpJob> httpJobs = new HashSet<>();
     private JSONObject configuration;
+    private boolean watchRevoked;
     private BLEBackgroundProtocol protocol;
     private Events events;
     private BluetoothGatt gatt;
@@ -72,6 +74,23 @@ public final class BLEBackgroundService extends Service {
             PowerManager power = getSystemService(PowerManager.class);
             wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, getPackageName() + ":BluetoothLEBackground");
             wakeLock.setReferenceCounted(false);
+            glucose = new BLEBackgroundGlucoseMonitor(this, main, new BLEBackgroundGlucoseMonitor.Host() {
+                @Override public void event(String name, JSONObject details) { record(name, details); }
+                @Override public void notification(boolean diagnostic, String title, String message) {
+                    postLocalNotification(diagnostic ? "bluetoothle_background_glucose_test" : "bluetoothle_background_glucose",
+                        diagnostic ? "Glucose diagnostics" : "Glucose uploads", 0x424c70, UUID.randomUUID().toString(),
+                        BLEBackgroundProtocol.object("title", title, "body", message));
+                }
+                @Override public void connectionNotification(boolean connected) {
+                    String title = connected ? "Glucose meter connected" : "Glucose meter disconnected";
+                    String message = connected ? "EMPECS is connected over Bluetooth." : "The EMPECS Bluetooth connection ended.";
+                    postLocalNotification("bluetoothle_background_glucose_connection", "Glucose meter connection",
+                        0x424c71, UUID.randomUUID().toString(), BLEBackgroundProtocol.object("title", title, "body", message));
+                }
+                @Override public void revoked() { if (!watchArmed() && !glucose.ownsBluetooth()) stopSelf(); }
+            }, wakeLock, cancellations);
+            try { glucose.configure(BLEBackgroundStore.glucose(this)); }
+            catch (Exception error) { record("glucose_recovery_unavailable", new JSONObject()); }
             IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(adapterChanges, filter, Context.RECEIVER_EXPORTED);
             else registerReceiver(adapterChanges, filter);
@@ -93,28 +112,32 @@ public final class BLEBackgroundService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (startupError != null) return START_NOT_STICKY;
         if (intent == null || RECOVER.equals(intent.getAction())) {
-            if (!recovery.active(now())) { revoke(); stopSelf(); return START_NOT_STICKY; }
+            if (!recovery.active(now()) && !glucoseArmed()) { revoke(); stopSelf(); return START_NOT_STICKY; }
             try {
-                if (configuration == null) { configure(recovery.configuration(), null); restored = true; }
+                if (configuration == null && recovery.active(now())) { configure(recovery.configuration(), null); restored = true; }
                 // A boot delivery must never reclaim a foreground page's BLE ownership.
                 if (events == null && !running) activate();
-            } catch (Exception error) { revoke(); stopSelf(); return START_NOT_STICKY; }
+            } catch (Exception error) { revoke(); if (!glucoseArmed()) return START_NOT_STICKY; }
         }
         // START_STICKY only requests OS restart. The encrypted state/boot path provide recovery policy.
-        return recovery.active(now()) ? START_STICKY : START_NOT_STICKY;
+        return recovery.active(now()) || glucoseArmed() ? START_STICKY : START_NOT_STICKY;
     }
     static double now() { return System.currentTimeMillis() / 1000.0; }
     public JSONObject configuration() { return configuration; }
-    public boolean ownsBluetooth() { return running || stopping || gatt != null; }
+    public boolean ownsBluetooth() { return running || stopping || gatt != null || (glucose != null && glucose.ownsBluetooth()); }
+    boolean glucoseArmed() { return glucose != null && glucose.armed(); }
+    void configureGlucose(JSONObject options) { glucose.configure(options); }
+    private boolean watchArmed() { return configuration != null && authorized(); }
     public void attach(Events sink) { events = sink; }
     public void detach(Events sink) { if (events == sink) events = null; }
-    private boolean authorized() { return configuration != null && (!configuration.has("restoration") || recovery.active(now())); }
+    private boolean authorized() { return !watchRevoked && configuration != null && (!configuration.has("restoration") || recovery.active(now())); }
     public void revoke() {
+        watchRevoked = true;
         try { recovery.revoke(); } catch (Exception error) { record("recovery_clear_failed", new JSONObject()); }
         lifetime++;
         if (history != null) history.cancel(); history = null;
         for (HttpJob job : new ArrayList<>(httpJobs)) job.cancel("Recovery revoked.");
-        suspend(error -> { if (error == null) stopSelf(); });
+        suspendWatch(error -> { if (error == null && !glucoseArmed() && (glucose == null || !glucose.ownsBluetooth())) stopSelf(); });
     }
     public void refreshExpiry() {
         if (configuration == null || !configuration.has("restoration")) return;
@@ -134,6 +157,7 @@ public final class BLEBackgroundService extends Service {
     public void configure(JSONObject options, Events sink) throws Exception {
         if (running || gatt != null || stopping) throw new IllegalStateException("Suspend native ownership before configuring.");
         configuration = BLEBackgroundProtocol.validate(options); events = sink;
+        watchRevoked = false;
         JSONObject configured = configuration;
         protocol = new BLEBackgroundProtocol(configuration, new BLEBackgroundProtocol.Host() {
             @Override public void event(String name, JSONObject details) { record(name, details); }
@@ -186,7 +210,12 @@ public final class BLEBackgroundService extends Service {
     }
     private BluetoothAdapter adapter() { BluetoothManager manager = getSystemService(BluetoothManager.class); return manager == null ? null : manager.getAdapter(); }
     private boolean canConnect() { return Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED; }
-    public void activate() { if (protocol == null || stopping || running || !authorized()) return; running = true; failures = 0; refreshExpiry(); connect(); }
+    public void activate() { activate(true); }
+    public void activate(boolean includeWatch) {
+        if (glucose != null) glucose.activate();
+        if (!includeWatch || protocol == null || stopping || running || !authorized()) return;
+        running = true; failures = 0; refreshExpiry(); connect();
+    }
     private void connect() {
         if (!running || stopping || gatt != null || !authorized()) return;
         try {
@@ -227,6 +256,10 @@ public final class BLEBackgroundService extends Service {
         if (done != null) done.complete(error);
     }
     public void suspend(BLEBackgroundProtocol.Done done) {
+        boolean glucoseStopped = glucose == null || glucose.suspend();
+        suspendWatch(error -> done.complete(error != null || glucoseStopped ? error : "Could not close the EMPECS GATT client."));
+    }
+    private void suspendWatch(BLEBackgroundProtocol.Done done) {
         running = false;
         if (history != null) history.cancel(); history = null;
         cancelStepRequests();
@@ -495,7 +528,9 @@ public final class BLEBackgroundService extends Service {
     }
     private final BroadcastReceiver adapterChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction()) || !running) return;
+            if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+            if (glucose != null) glucose.adapterChanged(canConnect() && adapter() != null && adapter().isEnabled());
+            if (!running) return;
             try {
                 if (canConnect() && adapter() != null && adapter().isEnabled()) { failures = 0; connect(); }
                 else { closeGatt("Bluetooth disabled or permission unavailable."); record("bluetooth_unavailable", new JSONObject()); }
@@ -656,6 +691,7 @@ public final class BLEBackgroundService extends Service {
     }
     @Override public void onDestroy() {
         running = false; lifetime++; instance = null; events = null;
+        if (glucose != null) glucose.destroy();
         try { closeGatt("Service stopped."); finishStop(null); } catch (RuntimeException error) { finishStop("Native GATT close failed."); }
         for (HttpJob job : new ArrayList<>(httpJobs)) job.cancel("Service stopped; delivery is unconfirmed.");
         network.shutdownNow(); cancellations.shutdown(); main.removeCallbacksAndMessages(null);

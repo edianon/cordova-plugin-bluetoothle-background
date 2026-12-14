@@ -2,9 +2,9 @@
 
 A native iOS and Android companion for **`cordova-plugin-bluetoothle` 6.7.4**. It handles configured BLE notifications, acknowledgements and HTTP reporting while the app is backgrounded. Foreground BLE continues through the original plugin. iOS reuses its Bluetooth manager; Android retires the parent's GATT clients before the foreground service opens its exclusive GATT client.
 
-The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. The host supplies the API destinations, authentication, and reading metadata.
+The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. An independent opt-in EMPECS glucose monitor sends live meter readings to a host-prepared endpoint. The host supplies API destinations, authentication, and reading metadata.
 
-Current version: **0.4.0 (unpublished)**. This implementation has automated protocol tests and native compile checks. Smartcare device results are described below; broader physical validation in each host app is still required before release.
+Current version: **0.5.0 (unpublished)**. Native glucose decoder tests are included; glucose-meter behavior and host app integration still need validation before release.
 
 ## iOS native recovery (0.3.0)
 
@@ -263,6 +263,32 @@ Official references checked 2026-11-17: [background BLE and companion/address re
 
 **Physical Android validation is pending.** Mocked JVM effects and APK compilation do not prove OS/OEM restart behavior, watch address stability, bonding, actual BLE notifications, API acceptance or foreground measurement behavior on a phone. See [VALIDATION.md](VALIDATION.md) for the separated matrix. No app installation/launch, real SOS or live POST was performed for this implementation.
 
+## EMPECS background glucose monitoring
+
+Configure the meter while the app is visible and foreground Bluetooth ownership is released. The `deviceId` is the selected meter's Core Bluetooth UUID on iOS and Bluetooth address on Android. Supply the current account session, patient and reading metadata, a host-prepared HTTPS endpoint, and authenticated headers containing `x-auth-token`:
+
+```ts
+await background.setEmpecsGlucose({
+    deviceId: selectedMeter.id, // iOS: peripheral UUID; Android: Bluetooth address
+    session, // accountId and expiresAt for the signed-in user
+    patientId,
+    url: preparedGlucoseURL,
+    headers: preparedHeaders, // Includes x-auth-token
+    device: apiDeviceId,
+    readingType: glucoseReadingTypeId,
+    source: apiSourceId,
+    notifyUpload: true,
+    notifyReceived: false,
+    notifyConnection: true // Optional; defaults to true
+});
+```
+
+The plugin connects to the selected meter's standard Glucose Service (`1808`), subscribes to glucose measurements (`2A18`), and reads the device serial (`2A25`). If the meter exposes a writable Date Time characteristic (`2A08`), the plugin attempts to set it to the phone's local time before subscribing; monitoring can continue if the clock is unavailable. Valid live readings are decoded with the meter serial, local-time timestamp, glucose value, and event (`No Event`, `After Meal`, `Before Meal`, or `Control Solution`), then POSTed as `{ readings: [reading] }` using the supplied metadata and headers. This handles live notifications; it does not request glucose history.
+
+`notifyReceived` shows an alert when a valid measurement arrives. `notifyUpload` shows one after a successful new upload; duplicate responses are recorded as duplicates and do not trigger that alert. `notifyConnection` controls connection and disconnection alerts and defaults to `true`. Request the app's notification permission in its foreground permission flow. Missing notification permission does not authorize Bluetooth or guarantee background execution.
+
+The configuration is opt-in and scoped to the supplied session. On Android it is encrypted with the other background credentials; on iOS it is stored in device-only Keychain when Core Bluetooth restoration is enabled. Call `syncEmpecsGlucoseCredential(currentToken)` after sign-in to retain the saved configuration only when its `x-auth-token` matches the current account. Omit the options to `setEmpecsGlucose()` to clear it. Expiry and HTTP 401/403 revoke the configuration. Transport failures have no durable retry queue, and OS scheduling, Bluetooth availability, meter range and network access still affect delivery.
+
 ## Simple TypeScript usage
 
 After the platform/device-ready event and the existing plugin's Bluetooth initialization:
@@ -444,6 +470,14 @@ To publish on GitHub, put this directory's contents in your chosen repository, i
 
 ## Versions
 
+### v0.5.0 — EMPECS glucose monitoring (unpublished)
+
+- Add opt-in iOS and Android live glucose monitoring for a configured EMPECS meter using the standard Glucose Service and authenticated reading uploads.
+- Decode meter serials, glucose values, timestamps and meal/control-solution events; set the meter clock when its Date Time characteristic is writable.
+- Add configurable local alerts for readings received, successful uploads, and meter connection changes.
+- Persist the account-scoped configuration securely and restore it while the session remains eligible. `syncEmpecsGlucoseCredential(currentToken)` clears it on token mismatch; expiry and HTTP 401/403 also revoke it.
+- Add native iOS and Android decoder and upload-result tests. No npm publication has been performed.
+
 ### v0.4.0 — Android recovery and native BP/PO history (unpublished)
 
 - Add Android encrypted account/session recovery, OS-requested service restart, post-unlock boot recovery and WebView-independent ownership, with disable/logout/credential-expiry revocation.
@@ -480,4 +514,4 @@ feat(android): add native background BLE monitoring and SOS support
 - Preserve existing iOS behavior
 - Bump version to 0.2.0
 
-See [CHANGELOG.md](CHANGELOG.md) for detailed changes and earlier versions.
+See [CHANGELOG.md](CHANGELOG.md) for earlier release history.

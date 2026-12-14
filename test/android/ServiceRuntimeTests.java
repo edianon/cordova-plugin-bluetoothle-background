@@ -353,6 +353,75 @@ public final class ServiceRuntimeTests {
         }
     }
 
+    private static void backgroundGlucoseWithoutWatch() throws Exception {
+        setup(new RecoveryHistoryTests.Memory(), false).revoke();
+        BLEBackgroundStore.glucoseOptions = obj("deviceId", ADDRESS, "session", session(), "patientId", "runtime-account",
+            "url", "https://example.invalid/glucose", "headers", obj("x-auth-token", "synthetic"),
+            "device", "EMPECS", "readingType", "gl", "source", "mobile", "notifyReceived", true, "notifyUpload", true);
+        BLEBackgroundService service = service();
+        BluetoothGatt gatt = recover(service);
+        BluetoothGattService measurement = new BluetoothGattService(BLEBackgroundProtocol.uuid("1808"));
+        BluetoothGattService information = new BluetoothGattService(BLEBackgroundProtocol.uuid("180A"));
+        gatt.services.put(measurement.getUuid(), measurement);
+        gatt.services.put(information.getUuid(), information);
+        BluetoothGattCharacteristic glucose = new BluetoothGattCharacteristic(measurement, BLEBackgroundProtocol.uuid("2A18"));
+        glucose.properties = BluetoothGattCharacteristic.PROPERTY_INDICATE;
+        BluetoothGattCharacteristic clock = new BluetoothGattCharacteristic(measurement, BLEBackgroundProtocol.uuid("2A08"));
+        BluetoothGattCharacteristic serial = new BluetoothGattCharacteristic(information, BLEBackgroundProtocol.uuid("2A25"));
+        gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_CONNECTED); Handler.idle();
+        gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_CONNECTED); Handler.idle();
+        NotificationManager notifications = service.getSystemService(NotificationManager.class);
+        check(gatt.discoveries == 1 && notifications.delivered.size() == 1 &&
+            notifications.delivered.get(0).title.equals("Glucose meter connected"), "A confirmed connection posts one alert by default");
+        gatt.callbacks.onServicesDiscovered(gatt, 0); Handler.idle();
+        check(gatt.subscriptions == 0 && gatt.writes.size() == 1 && gatt.writes.get(0).length == 7,
+            "EMPECS writes the phone clock before subscribing");
+        gatt.callbacks.onCharacteristicWrite(gatt, clock, 0); Handler.idle();
+        check(gatt.subscriptions == 1 && gatt.writes.size() == 1, "EMPECS subscribes after the clock write without a RACP request");
+        gatt.callbacks.onDescriptorWrite(gatt, glucose.getDescriptor(BLEBackgroundProtocol.uuid("2902")), 0); Handler.idle();
+        byte[] packet = {0x42, 0, 0, (byte) 0xea, 7, 12, 14, 10, 15, 59, 0, 0, 110, (byte) 0xb0, 0};
+        int before = posts.get();
+        gatt.callbacks.onCharacteristicChanged(gatt, glucose, packet); Handler.idle();
+        check(gatt.reads == 1 && posts.get() == before, "Live packet awaits meter serial");
+        stepPostResponse = "{}";
+        gatt.callbacks.onCharacteristicRead(gatt, serial, new byte[]{'M', '1'}, 0); Handler.idle();
+        awaitPosts(before + 1);
+        JSONObject reading = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
+        check(reading.getString("serial").equals("M1") && reading.getJSONObject("readingValue").getInt("glucose") == 110,
+            "Native upload uses the live meter value and serial in the foreground payload format");
+        check(notifications.delivered.size() == 3 && notifications.delivered.get(1).title.equals("Glucose reading received") &&
+            notifications.delivered.get(2).title.equals("Glucose reading uploaded") &&
+            notifications.delivered.get(2).text.equals("A new glucose reading has been uploaded."),
+            "Receipt and new upload each post their enabled notification");
+        stepPostResponse = "{\"message\":\"DUPLICATE reading\"}";
+        codes.add(409);
+        gatt.callbacks.onCharacteristicChanged(gatt, glucose, packet); Handler.idle();
+        awaitPosts(before + 2);
+        check(notifications.delivered.size() == 4 && notifications.delivered.get(3).title.equals("Glucose reading received"), "Duplicate reports reception only");
+        packet[1] = 4;
+        gatt.callbacks.onCharacteristicChanged(gatt, glucose, packet); Handler.idle();
+        check(posts.get() == before + 2 && notifications.delivered.size() == 4, "Stored packet produces no upload or alert");
+        gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED); Handler.idle();
+        gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED); Handler.idle();
+        check(gatt.closed && notifications.delivered.size() == 5 &&
+            notifications.delivered.get(4).title.equals("Glucose meter disconnected"), "A lost connection posts one disconnect alert by default");
+        service.activate();
+        BluetoothGatt reconnected = service.getSystemService(BluetoothManager.class).adapter.device.gatt;
+        reconnected.callbacks.onConnectionStateChange(reconnected, 0, BluetoothProfile.STATE_CONNECTED); Handler.idle();
+        service.suspend(error -> check(error == null, "Glucose releases GATT on foreground handoff"));
+        check(reconnected.closed && !service.ownsBluetooth() && notifications.delivered.size() == 6,
+            "Foreground handoff releases ownership silently");
+        service.configureGlucose(new JSONObject(BLEBackgroundStore.glucoseOptions.toString()).put("notifyConnection", false));
+        service.activate();
+        BluetoothGatt muted = service.getSystemService(BluetoothManager.class).adapter.device.gatt;
+        muted.callbacks.onConnectionStateChange(muted, 0, BluetoothProfile.STATE_CONNECTED); Handler.idle();
+        muted.callbacks.onConnectionStateChange(muted, 0, BluetoothProfile.STATE_DISCONNECTED); Handler.idle();
+        check(notifications.delivered.size() == 6, "Disabling connection alerts mutes connect and disconnect");
+        service.onDestroy();
+        BLEBackgroundStore.glucoseOptions = null;
+        stepPostResponse = null;
+    }
+
     public static void main(String[] args) throws Exception {
         URL.setURLStreamHandlerFactory(protocol -> {
             if(!"https".equals(protocol))return null;
@@ -400,6 +469,7 @@ public final class ServiceRuntimeTests {
         authenticationFailure();uploadNotifications();watchDiagnostics();
         backgroundSOSAlerts();
         backgroundStepReplacement();
+        backgroundGlucoseWithoutWatch();
         System.out.println(checks+" production Android service/boot checks passed with mocked Android/BLE/storage/HTTP boundaries.");
     }
 }

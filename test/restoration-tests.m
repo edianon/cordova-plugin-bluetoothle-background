@@ -53,13 +53,14 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) NSUInteger subscriptions;
 @property(nonatomic) NSMutableArray *writes;
 @property(nonatomic) FakeCharacteristic *lastRead;
+@property(nonatomic) CBCharacteristic *lastWritten;
 @end
 @implementation FakePeripheral
 - (void)discoverServices:(NSArray *)services { self.discoveries++; }
 - (void)discoverCharacteristics:(NSArray *)characteristics forService:(CBService *)service { self.characteristicDiscoveries++; }
 - (void)setNotifyValue:(BOOL)value forCharacteristic:(FakeCharacteristic *)characteristic { self.subscriptions++; }
 - (NSUInteger)maximumWriteValueLengthForType:(CBCharacteristicWriteType)type { return 512; }
-- (void)writeValue:(NSData *)value forCharacteristic:(CBCharacteristic *)characteristic type:(CBCharacteristicWriteType)type { [self.writes addObject:value]; }
+- (void)writeValue:(NSData *)value forCharacteristic:(CBCharacteristic *)characteristic type:(CBCharacteristicWriteType)type { self.lastWritten = characteristic; [self.writes addObject:value]; }
 - (void)readValueForCharacteristic:(FakeCharacteristic *)characteristic { self.lastRead = characteristic; }
 @end
 @interface FakeCentral : NSObject
@@ -1379,6 +1380,97 @@ static void testHostRestorationSwitch(void) {
         @"default host still opts the foreground central into restoration");
 }
 
+static void testBackgroundGlucoseClockAndCredentials(void) {
+    TestPlugin *plugin = [TestPlugin new];
+    FakeCentral *central = [FakeCentral new];
+    central.state = CBManagerStatePoweredOn;
+    FakePeripheral *meter = [FakePeripheral new];
+    meter.identifier = NSUUID.UUID;
+    meter.writes = [NSMutableArray array];
+    FakeService *measurement = [FakeService new], *information = [FakeService new];
+    measurement.UUID = [CBUUID UUIDWithString:@"1808"];
+    information.UUID = [CBUUID UUIDWithString:@"180A"];
+    FakeCharacteristic *notify = [FakeCharacteristic new], *clock = [FakeCharacteristic new], *serial = [FakeCharacteristic new];
+    notify.UUID = [CBUUID UUIDWithString:@"2A18"];
+    notify.properties = CBCharacteristicPropertyIndicate;
+    clock.UUID = [CBUUID UUIDWithString:@"2A08"];
+    clock.properties = CBCharacteristicPropertyWrite;
+    serial.UUID = [CBUUID UUIDWithString:@"2A25"];
+    measurement.characteristics = @[notify, clock];
+    information.characteristics = @[serial];
+    meter.services = @[measurement, information];
+    central.cached = @[meter];
+    [plugin prepare:@{} store:MemoryStore.new central:central];
+    MemoryStore *glucoseStore = MemoryStore.new;
+    NSDictionary *scope = @{@"accountId":@"patient", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 3600)};
+    NSDictionary *options = @{@"session":scope, @"headers":@{@"X-Auth-Token":@"same-token"}};
+    glucoseStore.state = @{@"configuration":options};
+    [plugin setValue:glucoseStore forKey:@"bgGlucoseStore"];
+    [plugin setValue:options forKey:@"bgGlucoseOptions"];
+    [plugin setValue:meter.identifier forKey:@"bgGlucoseID"];
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    [plugin bgEnterBackground];
+    CDVInvokedUrlCommand *sameToken = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{@"token":@"same-token"}]
+        callbackId:@"same" className:@"BluetoothLePlugin" methodName:@"backgroundSyncEmpecsGlucoseCredential"];
+    [plugin backgroundSyncEmpecsGlucoseCredential:sameToken];
+    check(glucoseStore.state != nil && [plugin.bgStatus[@"ownsBluetooth"] boolValue], @"Hydrating the same credential preserves native glucose recovery");
+    CDVInvokedUrlCommand *watchSession = [[CDVInvokedUrlCommand alloc] initWithArguments:@[scope]
+        callbackId:@"watch" className:@"BluetoothLePlugin" methodName:@"backgroundSetSession"];
+    [plugin backgroundSetSession:watchSession];
+    check([plugin.bgStatus[@"ownsBluetooth"] boolValue], @"Synchronizing the watch session leaves background glucose active");
+    for (NSUInteger attempt = 1; attempt <= 2; attempt++) {
+        meter.state = CBPeripheralStateConnected;
+        [plugin centralManager:(id)central didConnectPeripheral:(id)meter];
+        check(meter.writes.count == attempt && [meter.writes.lastObject length] == 7 && meter.lastWritten == (id)clock,
+            @"Every EMPECS connection writes one meter clock packet");
+        check(meter.subscriptions == attempt - 1, @"The clock write precedes subscription");
+        [plugin peripheral:(id)meter didWriteValueForCharacteristic:(id)clock error:nil];
+        check(meter.subscriptions == attempt && meter.lastRead == serial, @"Clock completion starts the subscription and serial read");
+        meter.state = CBPeripheralStateDisconnected;
+        [plugin centralManager:(id)central didDisconnectPeripheral:(id)meter error:nil];
+        if (attempt == 1) [plugin centralManagerDidUpdateState:(id)central];
+    }
+    CDVInvokedUrlCommand *newToken = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{@"token":@"new-token"}]
+        callbackId:@"new" className:@"BluetoothLePlugin" methodName:@"backgroundSyncEmpecsGlucoseCredential"];
+    [plugin backgroundSyncEmpecsGlucoseCredential:newToken];
+    check(glucoseStore.state == nil && [plugin valueForKey:@"bgGlucoseOptions"] == nil, @"A replaced credential revokes glucose recovery");
+}
+
+static void testGlucoseConnectionNotifications(void) {
+    for (NSUInteger scenario = 0; scenario < 3; scenario++) {
+        FakeCentral *central = [FakeCentral new];
+        central.state = CBManagerStatePoweredOn;
+        FakePeripheral *meter = [FakePeripheral new];
+        meter.identifier = NSUUID.UUID;
+        meter.state = CBPeripheralStateDisconnected;
+        central.cached = @[meter];
+        TestPlugin *plugin = [TestPlugin new];
+        [plugin prepare:@{} store:MemoryStore.new central:central];
+        NSMutableDictionary *options = [@{@"session":@{@"expiresAt":@(NSDate.date.timeIntervalSince1970 + 3600)}} mutableCopy];
+        if (scenario == 1) options[@"notifyConnection"] = @NO;
+        [plugin setValue:options forKey:@"bgGlucoseOptions"];
+        [plugin setValue:meter.identifier forKey:@"bgGlucoseID"];
+        UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+        [plugin bgEnterBackground];
+        check(central.connects == 1 && plugin.watchDiagnostics.count == 0, @"A pending EMPECS connection stays silent");
+        meter.state = CBPeripheralStateConnected;
+        [plugin centralManager:(id)central didConnectPeripheral:(id)meter];
+        [plugin centralManager:(id)central didConnectPeripheral:(id)meter];
+        NSUInteger expected = scenario == 1 ? 0 : 1;
+        check(plugin.watchDiagnostics.count == expected, @"A connected EMPECS meter alerts once when enabled");
+        if (expected) check([plugin.watchDiagnostics[0][@"message"][@"title"] isEqual:@"Glucose meter connected"], @"Correct connection title");
+        if (scenario == 2) [plugin bgEnterForeground];
+        meter.state = CBPeripheralStateDisconnected;
+        [plugin centralManager:(id)central didDisconnectPeripheral:(id)meter error:nil];
+        [plugin centralManager:(id)central didDisconnectPeripheral:(id)meter error:nil];
+        if (scenario == 0) {
+            expected++;
+            check([plugin.watchDiagnostics.lastObject[@"message"][@"title"] isEqual:@"Glucose meter disconnected"], @"Correct disconnection title");
+        }
+        check(plugin.watchDiagnostics.count == expected, @"Only the enabled background disconnection alerts");
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         testHostRestorationSwitch();
@@ -1656,6 +1748,8 @@ int main(void) {
         testConnectionReadySteps();
         testWatchDiagnostics();
         testBackgroundSOSAlerts();
+        testGlucoseConnectionNotifications();
+        testBackgroundGlucoseClockAndCredentials();
         printf("Native restoration/ownership and BP/PO/steps history passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
     }
 }

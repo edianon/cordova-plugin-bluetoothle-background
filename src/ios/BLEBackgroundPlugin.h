@@ -10,6 +10,8 @@
 + (void)restoreAtLaunch:(NSDictionary *)launchOptions NS_SWIFT_NAME(restore(atLaunch:));
 - (void)backgroundSetSession:(CDVInvokedUrlCommand *)command;
 - (void)backgroundSetUrionBPHistory:(CDVInvokedUrlCommand *)command;
+- (void)backgroundSetEmpecsGlucose:(CDVInvokedUrlCommand *)command;
+- (void)backgroundSyncEmpecsGlucoseCredential:(CDVInvokedUrlCommand *)command;
 - (void)backgroundArmUrionStepsTest:(CDVInvokedUrlCommand *)command;
 - (void)backgroundPrepareAccessorySetup:(CDVInvokedUrlCommand *)command;
 - (void)backgroundFinishAccessorySetup:(CDVInvokedUrlCommand *)command;
