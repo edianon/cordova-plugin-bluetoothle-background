@@ -187,6 +187,7 @@ static BOOL booleanOption(id value) { return !value || CFGetTypeID((__bridge CFT
     while (self.pendingBytes.length >= length) {
         NSData *packet = [self.pendingBytes subdataWithRange:NSMakeRange(0, length)];
         [self.pendingBytes replaceBytesInRange:NSMakeRange(0, length) withBytes:NULL length:0];
+        if (self.receivePacket) self.receivePacket(packet);
         const uint8_t *bytes = packet.bytes;
         if ([self.configuration[@"checksum"] isEqual:@"sum8"]) {
             uint8_t checksum = 0;

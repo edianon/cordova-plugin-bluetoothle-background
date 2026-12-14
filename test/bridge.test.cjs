@@ -18,11 +18,13 @@ test('all methods reuse the existing BluetoothLePlugin service', async () => {
     await bridge.preflight();
     await bridge.setSession();
     await bridge.setUrionBPHistory(configuration);
+    const session = { accountId: 'test', expiresAt: 4000000000 };
+    await bridge.armUrionStepsTest(session);
     await bridge.prepareAccessorySetup();
     await bridge.finishAccessorySetup();
-    assert.deepEqual(calls.map(call => call.service), Array(11).fill('BluetoothLePlugin'));
-    assert.deepEqual(calls.map(call => call.method), ['backgroundConfigure', 'backgroundStart', 'backgroundStop', 'backgroundStop', 'backgroundGetStatus', 'backgroundClearEvents', 'backgroundPreflight', 'backgroundSetSession', 'backgroundSetUrionBPHistory', 'backgroundPrepareAccessorySetup', 'backgroundFinishAccessorySetup']);
-    assert.deepEqual(calls.map(call => call.args), [[configuration], [{}], [{ disarm: true }], [{ disarm: false }], [{}], [{}], [{}], [{}], [configuration], [{}], [{}]]);
+    assert.deepEqual(calls.map(call => call.service), Array(12).fill('BluetoothLePlugin'));
+    assert.deepEqual(calls.map(call => call.method), ['backgroundConfigure', 'backgroundStart', 'backgroundStop', 'backgroundStop', 'backgroundGetStatus', 'backgroundClearEvents', 'backgroundPreflight', 'backgroundSetSession', 'backgroundSetUrionBPHistory', 'backgroundArmUrionStepsTest', 'backgroundPrepareAccessorySetup', 'backgroundFinishAccessorySetup']);
+    assert.deepEqual(calls.map(call => call.args), [[configuration], [{}], [{ disarm: true }], [{ disarm: false }], [{}], [{}], [{}], [{}], [configuration], [session], [{}], [{}]]);
     delete global.cordova;
 });
 
@@ -33,6 +35,31 @@ test('native failures and browser-only usage reject clearly', async () => {
     await assert.rejects(bridge.stop(), /busy/);
     delete global.cordova;
     await assert.rejects(bridge.getStatus(), /native iOS/);
+});
+
+test('a timed step test passes seconds separately from the saved session', async t => {
+    const session = { accountId: 'test', expiresAt: 4000000000 };
+    t.after(() => { delete global.cordova; });
+    global.cordova = { exec(resolve, reject, service, method, args) {
+        assert.equal(method, 'backgroundArmUrionStepsTest');
+        assert.deepEqual(args, [{ ...session, delaySeconds: 60 }]);
+        resolve({});
+    } };
+    await bridge.armUrionStepsTest(session, 60);
+    assert.equal(session.delaySeconds, undefined);
+});
+
+test('setSession can persist local notifications separately from the caller session object', async t => {
+    const session = { accountId: 'test', expiresAt: 4000000000 };
+    const notifications = { diagnosticUrionFrames: true, incidentDelivery: { title: 'Sent', body: 'Received' } };
+    t.after(() => { delete global.cordova; });
+    global.cordova = { exec(resolve, reject, service, method, args) {
+        assert.equal(method, 'backgroundSetSession');
+        assert.deepEqual(args, [{ ...session, localNotifications: notifications }]);
+        resolve({});
+    } };
+    await bridge.setSession(session, notifications);
+    assert.equal(session.localNotifications, undefined);
 });
 
 test('configuration passes a plain custom request to native without sending or stringifying it', async t => {

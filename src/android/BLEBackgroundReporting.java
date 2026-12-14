@@ -24,20 +24,28 @@ public final class BLEBackgroundReporting {
         return envelope.toString().getBytes(StandardCharsets.UTF_8);
     }
     public static HttpURLConnection request(JSONObject reporting, byte[] body, Transport transport) throws Exception {
+        HttpURLConnection connection = request(reporting, "POST", transport);
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(body.length);
+        return connection;
+    }
+    static HttpURLConnection request(JSONObject reporting, String method, Transport transport) throws Exception {
         HttpURLConnection connection = transport.open(new URL(reporting.getString("url")));
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(reporting.optInt("timeoutMs", 8000));
         connection.setReadTimeout(reporting.optInt("timeoutMs", 8000));
-        connection.setRequestMethod("POST"); connection.setDoOutput(true); connection.setUseCaches(false);
-        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setRequestMethod(method); connection.setUseCaches(false);
+        if ("POST".equals(method)) connection.setRequestProperty("Content-Type", "application/json");
         JSONObject headers = reporting.optJSONObject("headers");
         if (headers != null) { Iterator<String> keys = headers.keys(); while (keys.hasNext()) { String key = keys.next(); connection.setRequestProperty(key, headers.getString(key)); } }
-        connection.setFixedLengthStreamingMode(body.length);
         return connection;
+    }
+    static void writeBody(HttpURLConnection connection, byte[] body) throws java.io.IOException {
+        try (OutputStream stream = connection.getOutputStream()) { stream.write(body); }
     }
     public static int send(HttpURLConnection connection, byte[] body) throws Exception {
         try {
-            try (OutputStream stream = connection.getOutputStream()) { stream.write(body); }
+            writeBody(connection, body);
             int code = connection.getResponseCode();
             // Do not consume or log potentially sensitive/unbounded response bodies.
             InputStream response = code >= 400 ? connection.getErrorStream() : connection.getInputStream();

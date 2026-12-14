@@ -55,9 +55,35 @@ public final class BLEBackgroundRecovery {
     public boolean setSession(JSONObject session, double now) throws Exception {
         JSONObject previous = session();
         boolean valid = validSession(session, now);
+        JSONObject notifications = null;
+        if (valid && session.has("localNotifications")) {
+            notifications = session.getJSONObject("localNotifications");
+            for (String key : new String[]{"diagnosticUrionFrames", "stepDiagnostics"}) {
+                if (notifications.has(key) && !(notifications.opt(key) instanceof Boolean))
+                    throw new IllegalArgumentException(key + " must be a boolean.");
+            }
+            if (notifications.has("mutedUploads")) {
+                JSONArray mutedUploads = notifications.getJSONArray("mutedUploads");
+                for (int index = 0; index < mutedUploads.length(); index++) {
+                    Object key = mutedUploads.get(index);
+                    if (!"bloodPressure".equals(key) && !"bloodOxygen".equals(key) && !"steps".equals(key) && !"heartRate".equals(key))
+                        throw new IllegalArgumentException("Unknown upload notification type.");
+                }
+            }
+            for (String key : new String[]{"incidentDelivery", "incidentDeliveryUnavailable"}) {
+                if (!notifications.has(key)) continue;
+                JSONObject message = notifications.getJSONObject(key);
+                for (String field : new String[]{"title", "body"}) {
+                    if (!(message.opt(field) instanceof String) || message.optString(field).isEmpty())
+                        throw new IllegalArgumentException("Incident delivery notifications require a title and body.");
+                }
+            }
+        }
         boolean changed = !valid || previous == null || !previous.optString("accountId").equals(session.optString("accountId")) || previous.optDouble("expiresAt") != session.optDouble("expiresAt");
         if (changed) revoke();
-        if (valid) state.put("session", BLEBackgroundProtocol.copy(session)); else state.remove("session");
+        if (valid) state.put("session", BLEBackgroundProtocol.object("accountId", session.optString("accountId"), "expiresAt", session.opt("expiresAt")));
+        else state.remove("session");
+        if (notifications != null) state.put("localNotifications", BLEBackgroundProtocol.copy(notifications));
         if (state.optBoolean("armed") && !active(now)) { revoke(); changed = true; }
         if (configuration() != null) save(snapshot());
         return changed;
@@ -93,10 +119,12 @@ public final class BLEBackgroundRecovery {
             if (previous == null || !sameValue(previous.opt(key), configuration.opt(key))) sameProtocol = false;
         }
         JSONObject incidents = sameProtocol ? state.optJSONObject("incidents") : null;
+        JSONObject notifications = state.optJSONObject("localNotifications");
         revoke();
         JSONObject next = snapshot();
         next.put("configuration", BLEBackgroundProtocol.copy(configuration)).put("armed", false);
         if (incidents != null) next.put("incidents", incidents);
+        if (notifications != null) next.put("localNotifications", notifications);
         save(next);
     }
     public void arm(double now) throws Exception {
@@ -122,6 +150,9 @@ public final class BLEBackgroundRecovery {
         JSONObject options = state.optJSONObject("urionBPHistory");
         if (options == null || !sameSession(session(), options.optJSONObject("session"))) return null;
         return BLEBackgroundProtocol.copy(options);
+    }
+    public JSONObject localNotifications(double now) {
+        return active(now) ? state.optJSONObject("localNotifications") : null;
     }
     public JSONObject cursor(String serial, int kind) throws Exception {
         JSONObject accounts = storage.loadCursors();

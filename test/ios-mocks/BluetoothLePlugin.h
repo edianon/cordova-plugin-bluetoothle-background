@@ -9,6 +9,7 @@
 }
 #define COMMAND(name) - (void)name:(CDVInvokedUrlCommand *)command;
 COMMAND(initialize) COMMAND(startScan) COMMAND(stopScan) COMMAND(connect) COMMAND(reconnect)
+COMMAND(initializePeripheral)
 COMMAND(disconnect) COMMAND(close) COMMAND(discover) COMMAND(services) COMMAND(characteristics)
 COMMAND(descriptors) COMMAND(read) COMMAND(subscribe) COMMAND(unsubscribe) COMMAND(write) COMMAND(writeQ)
 COMMAND(readDescriptor) COMMAND(writeDescriptor) COMMAND(rssi)

@@ -22,7 +22,7 @@ function run(command, args) {
 }
 try {
     run('javac', ['-Xlint:all', '-Werror', '-cp', json, '-d', directory,
-        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Recovery'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java']);
+        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Steps', 'Recovery'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.BackgroundTests']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.RecoveryHistoryTests']);
     const mockSources = Object.entries(require('../test/android/runtime-mocks.cjs')).map(([name, source]) => {

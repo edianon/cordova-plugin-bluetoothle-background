@@ -2,7 +2,7 @@
 
 A native iOS and Android companion for **`cordova-plugin-bluetoothle` 6.7.4**. It handles configured BLE notifications, acknowledgements and HTTP reporting while the app is backgrounded. Foreground BLE continues through the original plugin. iOS reuses its Bluetooth manager; Android retires the parent's GATT clients before the foreground service opens its exclusive GATT client.
 
-The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. An optional native iOS/Android Urion BP Watch history reader adds native blood pressure (BP) and blood oxygen (PO/SpO2) extraction; the host supplies its API destination, authentication and reading metadata.
+The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. The host supplies the API destinations, authentication, and reading metadata.
 
 Current version: **0.4.0 (unpublished)**. This implementation has automated protocol tests and native compile checks. Smartcare device results are described below; broader physical validation in each host app is still required before release.
 
@@ -80,28 +80,39 @@ The iOS `after_prepare` hook changes only the generated `BluetoothLePlugin` regi
 
 Ensure the host app has an appropriate `NSBluetoothAlwaysUsageDescription` in its Info.plist. This package does not invent permission wording on the app's behalf. Rebuild the native app after installation; a web reload is insufficient.
 
-## iOS Urion BP Watch history
+## iOS and Android Urion BP Watch history
 
 After arming the existing Urion watch session in the foreground, prepare authenticated history delivery:
 
 ```ts
 await background.setUrionBPHistory({
     deviceId: selectedWatch.address,
+    iosSerialSource: 'manufacturerData', // Optional on iOS.
+    androidSerialSource: 'deviceAddress', // Optional on Android.
     session, // Same accountId and expiresAt as the armed recovery session.
     url: preparedUploadURL,
     headers: preparedPlainHeaders, // Includes x-auth-token.
     device: apiDeviceId,
     readingType: bpReadingTypeId,
     poReadingType: poReadingTypeId, // Optional; omit to keep BP-only behavior.
+    steps: { // Optional and independent of poReadingType.
+        readingType: stepsReadingTypeId,
+        historyUrl: preparedHistoryURL,
+        historyHeaders: preparedHistoryHeaders
+    },
     source: apiSourceId
 });
 ```
 
 On iOS this API requires a matching armed recovery session, a foreground caller with native Bluetooth ownership released, HTTPS, a nonempty `x-auth-token`, and the Urion 16-byte `sum8` frame configuration. `poReadingType` must differ from the BP reading type. It provisions the upload configuration in device-only Keychain without starting a connection or sending a request. It reuses the armed session's connection and serialized command queue; SOS acknowledgements take priority over queued history commands. Android implements the same upload contract with its native storage and lifecycle described below.
 
-On background connection/restoration, after notification subscription is ready, native code schedules BP and then PO history when configured. Checksum-valid `73 02` BP and `73 03` PO data-change notifications schedule another read of their respective type. Response matching, pending work and upload progress are kept separate by type. A failed or timed-out GATT exchange blocks that type until a new connection, preventing late responses from being consumed by a new request. Identity failures block both types. Notifications report that data changed; they do not contain an exact-time PO measurement.
+On background connection/restoration, after notification subscription is ready, native code schedules BP and then PO history when configured. Checksum-valid `73 02` BP and `73 03` PO data-change notifications schedule another read of their respective type. Response matching, pending work and upload progress are kept separate by type. A failed or timed-out GATT exchange blocks that type until a new connection, preventing late responses from being consumed by a new request. Identity failures prevent history reads. Notifications report that data changed; they do not contain an exact-time PO measurement.
 
-The reader derives the `bpw…` serial from System ID (`180A` / `2A23`) on the native connection, independently of foreground scans. BP uses command `0x14`, requesting pages of 50 records with a maximum of ten pages per attempt. PO uses command `0x2D` for each Manila calendar day, initially covering today and the previous 29 days, then starting at the last uploaded day within that window. The PO index declares the sample interval; the observed watch interval is 60 minutes. Slots therefore have hourly timestamps even when a spot measurement was taken between hours. Zero samples are ignored. An exact spot-measurement time cannot be recovered from this history format.
+On iOS, set `iosSerialSource: 'manufacturerData'` to use the selected Urion watch's advertised MAC for history uploads. The plugin reads six bytes starting at offset 4 and adds the lowercase `bpw` prefix. While an account is signed in, the native scan can capture the advertisement before arming. The plugin saves the observed serial for the matching account and peripheral in device-only Keychain once the host opts in. Future background connections and relaunches reuse it. A first-time setup or an upgrade needs one complete manufacturer advertisement from the selected watch. While waiting for it, the plugin records `bp_history_serial_missing` and continues handling SOS. The plugin keeps a valid observation in memory if Keychain saving fails and can retry persistence when history starts. The serial is omitted from diagnostic events.
+
+To apply this policy at native startup to previously saved history configuration, set the boolean `BLEBackgroundUrionSerialFromManufacturerData` in the host's Info.plist to `true`. Hosts that omit both opt-ins use System ID (`180A` / `2A23`).
+
+BP uses command `0x14`, requesting pages of 50 records with a maximum of ten pages per attempt. PO uses command `0x2D` for each Manila calendar day, initially covering today and the previous 29 days, then starting at the last uploaded day within that window. The PO index declares the sample interval and the observed watch interval is 60 minutes. Slots therefore have hourly timestamps even when a spot measurement was taken between hours. Zero samples are ignored. An exact spot-measurement time cannot be recovered from this history format.
 
 Both types preserve the existing Smartcare date adjustment: read the raw watch timestamp's clock components in `Asia/Manila`, interpret those components in the phone's current time zone, then convert to UTC for the payload's `date`. The payload's `timezone` is the phone time-zone identifier. Paging and saved upload progress use the raw watch timestamp, independently of this adjustment.
 
@@ -112,7 +123,72 @@ Uploads POST `{ readings: [...] }` with the native serial, supplied `device`, `r
 | BP | `{ systolic, diastolic, pulseRate }` | `[systolic, diastolic, pulseRate]` |
 | PO | `{ spo2, pulseRate: 0 }` | `[spo2, 0]` |
 
-The oldest eligible reading is sent first. On HTTP success, all remaining eligible readings are sent in one batch. Every HTTP 2xx counts as success, including a JSON body containing `errorFound` or duplicate-reading errors. The response body is not used to decide success. Failure ends that type's attempt without UI error or automatic HTTP retry, and its remaining readings are discarded from memory. A later history read may fetch them again; there is no persisted failed-reading queue.
+For BP and PO, the oldest eligible reading is sent first. On HTTP success, all remaining eligible readings are sent in one batch. Every HTTP 2xx counts as success, including a JSON body containing `errorFound` or duplicate-reading errors. The response body is not used to decide success. Failure ends that type's attempt without UI error or automatic HTTP retry, and its remaining readings are discarded from memory. A later history read may fetch them again; there is no persisted failed-reading queue.
+
+### Opt-in iOS heart-rate uploads
+
+To handle Urion `73 01`, pass `heartRate: { url, headers, hourlyWindowLastMinute }` to `setUrionBPHistory()`. Supply the HTTPS heart-rate endpoint and its authenticated headers. Set `hourlyWindowLastMinute: 3` to accept triggers during minutes `00` through `03`, inclusive, on the phone clock at receipt. The option accepts integers from 0 through 59 and takes precedence over `atStartOfHourOnly`. Without a window, `atStartOfHourOnly: true` accepts minute `00` and omitting both options accepts triggers throughout the hour. Android currently handles the other configured reading types.
+
+The native reader runs `0x15` for the Manila calendar day of the notification and waits for the full response. It posts the newest nonzero slot as a single JSON object with `serial`, `device`, the adjusted UTC `date`, the phone `timezone`, and numeric `heartRate` in bpm. The account/watch cursor advances after HTTP 2xx or an HTTP 409 with a duplicate message in the response. An unchanged slot is skipped after confirmation.
+
+### Opt-in background upload notifications
+
+To show a local confirmation, add `uploadNotifications` to the options passed to `setUrionBPHistory()`. Each reading type can be enabled independently by supplying its title and body:
+
+```ts
+await background.setUrionBPHistory({
+    ...historyOptions,
+    uploadNotifications: {
+        bloodPressure: { title: 'Watch data uploaded', body: 'New blood pressure data from your watch was uploaded.' },
+        bloodOxygen: { title: 'Watch data uploaded', body: 'New blood oxygen data from your watch was uploaded.' },
+        steps: { title: 'Watch data uploaded', body: 'New step data from your watch was uploaded.' },
+        heartRate: { title: 'Watch data uploaded', body: 'New heart rate data from your watch was uploaded.' }
+    }
+});
+```
+
+Omitting `uploadNotifications` keeps the feature off. Each confirmation follows a complete, successful upload triggered by `73 01` (iOS), `73 02`, `73 03`, or `73 04` while native background monitoring owns the watch. For heart rate, a recognized duplicate also counts as success. Routine connection history, empty reads, failed uploads, and callbacks invalidated by handoff produce no confirmation. Steps also require the optional step replacement configuration below.
+
+Request the app's notification permission in the foreground. Hosts can use their existing permission flow, including Capacitor Local Notifications. iOS posts through `UNUserNotificationCenter`; Android posts through the separate **Watch data uploads** channel (`bluetoothle_background_uploads`), which requires `POST_NOTIFICATIONS` permission on Android 13 and later. Uploads proceed according to the existing rules when notifications are disabled. The plugin posts locally using the supplied text and does not add reading values to that text.
+
+To update alert preferences after arming, pass the current recovery session and its notification options to `setSession()`. Its optional `mutedUploads` array suppresses confirmations for the listed keys (`bloodPressure`, `bloodOxygen`, `steps`, or `heartRate`). An empty array enables all configured confirmations. Reads and uploads continue when their confirmations are muted.
+
+### Temporary watch reception diagnostics
+
+Pass `{ diagnosticUrionFrames: true }` as the second argument to `setSession()` to opt in. Native background monitoring posts a **Watch notification received (test)** local notification with the complete hexadecimal frame. This displays watch-initiated `73 xx`, `37`, and empty-payload `51` frames, including frames with invalid checksums. Reading responses and command acknowledgements are excluded. The normal BLE processing still validates the checksum.
+
+This diagnostic uses the app's notification permission and the Android **Watch diagnostics** channel (`bluetoothle_background_watch_diagnostics`). It is available without history configuration. Hosts that already set `diagnosticWatchNotifications` in `setUrionBPHistory()` retain that behavior until they pass session notification options. To turn diagnostics off, pass `diagnosticUrionFrames: false` or omit that field from the session notification options.
+
+For checksum-valid `73 04` triggers, the same opt-in records the step replacement stages. If the workflow stops, a **Watch steps upload (test)** alert identifies the stage and includes the HTTP status when available. These stage diagnostics exclude reading values, server response bodies and credentials.
+
+Use `stepDiagnostics` in `setSession()` to control step diagnostic alerts separately from the raw frame alerts. On iOS this also controls test-start and replacement-verification alerts for explicitly armed step tests. Omitting the option keeps the existing diagnostic behavior.
+
+### Opt-in background incident delivery notifications
+
+Pass an `incidentDelivery` message with a `title` and `body` in the second argument to `setSession()` to show a local alert after an HTTP 2xx response to a native background incident POST. This works with any configured incident rule, including Urion SOS, and requires no history configuration. It uses the app's notification permission and the Android **Watch data uploads** channel. BLE acknowledgement and HTTP delivery retain their existing behavior when alerts are disabled.
+
+Pass an optional `incidentDeliveryUnavailable` message with a `title` and `body` to show a local alert when the server returns HTTP 503. The incident is still recorded as a failed delivery. Other response statuses and network failures follow the existing delivery behavior.
+
+The session notification options replace previous values for the same recovery session. Omitting the second argument keeps that session's previously stored options. Pass an empty object to turn the session alerts off. Account revocation clears the options.
+
+### Opt-in daily step replacement
+
+Omit `steps` to keep existing BP, PO, and SOS behavior. With `steps` configured, a checksum-valid `73 04` received on the native watch connection queues a read. The reader requests the current watch day with `0x07` and day offset `0`. It waits for both same-day frames before extracting steps, calories, and walking distance in meters. Repeated notifications coalesce while work is queued. SOS acknowledgement still takes priority on the native BLE write queue. A host can also explicitly arm the iOS one-shot described below.
+
+Use distinct BP, PO (if present), and step reading-type IDs. Supply HTTPS upload and history URLs with no query string, credentials in the URL, or fragment. Both header objects require the current session's `x-auth-token`. Include any additional history API headers in `historyHeaders`. The configuration is stored and revoked with the armed recovery session on each platform. Hosts continue to own foreground handling.
+
+The parser uses the reported watch calendar date at midnight in the phone's time zone. The plugin skips zero-step totals. It queries `historyUrl` with `metric=Activity Steps`, the same adjusted UTC timestamp for `start_date` and `end_date`, `per_page=50`, and `sort=-date`. The service must return `{ data: [{ date, deviceSerial, readingId }] }` with timezone-aware ISO dates and string reading IDs. The plugin matches the exact timestamp and native watch serial, then deletes matching IDs at `{url}/{readingId}` with the upload headers. Each DELETE that receives an HTTP status from 100 through 599 allows the next operation, including HTTP 400, 404 and 503. After the last response the plugin posts one reading to `url` with the shared fields above and the following step values.
+
+```json
+{
+  "readingValue": { "steps": 4280, "calories": 168, "distance": 3120 },
+  "value": [4280, 168, 3120]
+}
+```
+
+A failed lookup or a DELETE without an HTTP response stops the attempt. The step POST accepts an explicit `duplicate_reading` acknowledgement, including in an HTTP error response. A nonempty `rawResponse.errorFound` or `errorFound` array succeeds only when every entry has `error: "duplicate_reading"`. Other responses follow HTTP success status. Diagnostics record the DELETE status and the accepted POST outcome. Previous deletions remain effective if a later operation fails.
+
+On iOS, a foreground host can call `armUrionStepsTest(session, 60)` to schedule one test a minute after the app enters the background, or omit the delay to test as soon as the watch subscription is ready. Both timings require native ownership and an active notification subscription. iOS may defer the timer while suspended. A real `73 04` during the wait consumes the same one-shot. The test reads the final history back to verify the matching row count and total. Each test requires an explicit call.
 
 Only successful requests advance the device-only Keychain cursor, scoped to the account and native watch serial. BP accepts timestamps strictly newer than its cursor. PO saves both raw timestamp and SpO2 and accepts a newer timestamp **or the same latest timestamp with a different SpO2**. A legacy timestamp-only PO cursor permits that slot once to learn its value. If the oldest probe succeeds and the remaining batch fails, only the probe's successful progress is retained. BP and PO cursors are independent. Disable/logout revokes recovery and upload credentials; successful-upload cursors remain scoped for later use by the same account and watch.
 
@@ -167,7 +243,7 @@ Connection attempts use the existing 15-second setup deadline and `maxConnection
 
 ### Android BP and PO history
 
-Call `setUrionBPHistory()` with the armed device/session and the host-prepared HTTPS URL, plain headers and reading metadata, using the same API as iOS. It does not create another session or connect from JavaScript. After notifications are ready, native code reads **180A / 2A23 System ID** and derives `bpw…`; missing/invalid identity leaves SOS operational and skips history for that connection. Identity reads and command writes share the serialized ATT queue.
+Call `setUrionBPHistory()` with the armed device/session and the host-prepared HTTPS URL, plain headers and reading metadata, using the same API as iOS. Set `androidSerialSource: 'deviceAddress'` to derive the `bpw…` serial from the connected device's Android Bluetooth address. The plugin verifies that the address matches the armed watch, removes the colons, and lowercases it. Set the host Android boolean resource `ble_background_urion_serial_from_device_address` to `true` to apply this policy at native startup, including recovery of previously saved history configuration. Hosts using the default System ID mode read `180A` / `2A23` over the serialized ATT queue. Both modes skip history when the identity is unavailable, with SOS still active.
 
 The native readers mirror iOS: BP `0x14`, 50 records/page, at most ten pages; PO `0x2D` per Manila calendar day, initially today plus 29 previous days. PO's index supplies the interval (observed 60 minutes), zero slots are missing, and slots do not reveal an exact between-hour spot-measurement timestamp. Checksum-valid 16-byte `73 02` / `73 03` notifications request BP / PO refresh independently. A timed-out/invalid history exchange blocks that type until a new connection because late packets lack request IDs; another type and SOS can continue. Failed System ID ATT timeouts retire the client before any further ATT operation.
 
@@ -373,8 +449,14 @@ To publish on GitHub, put this directory's contents in your chosen repository, i
 - Add Android encrypted account/session recovery, OS-requested service restart, post-unlock boot recovery and WebView-independent ownership, with disable/logout/credential-expiry revocation.
 - Preserve native SOS submission claims and bounded ACK attempts across restart; adopt recovered GATT ownership before foreground measurements.
 - Add Android System ID serial discovery, BP/PO readers, SOS-priority ATT operations, oldest-first/batch uploads and independent account/watch/type success cursors, matching the existing iOS upload contract.
+- Add optional native `73 04` daily step replacement on iOS and Android using host-supplied history and upload configuration.
+- Add opt-in native iOS heart-rate uploads on `73 01` with an optional phone-clock hour filter and duplicate-response handling.
+- Add per-reading-type, opt-in native local notifications after successful background uploads triggered by the watch.
+- Allow changing upload confirmation and step diagnostic alert preferences through the active recovery session.
+- Add optional test notifications that show raw watch-initiated frames on receipt.
+- Add opt-in local alerts for successful background incident POSTs and HTTP 503 responses, and support raw Urion test alerts without a history upload configuration.
 - Document companion/presence/scan alternatives, Force stop and Active apps Stop distinctions, mocked/compile validation and pending physical Android tests.
-- Keep iOS native behavior unchanged and retain the BluetoothLE 6.7.4 parent dependency. No npm publication has been performed.
+- Retain the BluetoothLE 6.7.4 parent dependency. No npm publication has been performed.
 
 ### v0.3.0 — iOS native recovery and BP/PO history (unpublished)
 

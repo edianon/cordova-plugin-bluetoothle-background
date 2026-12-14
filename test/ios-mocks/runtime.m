@@ -3,6 +3,8 @@ NSUInteger MockForegroundStateCallbacks;
 NSUInteger MockForegroundInitializeCalls;
 NSUInteger MockForegroundDiscoveries;
 CBManagerState MockForegroundInitializeState;
+NSDictionary *MockForegroundInitializeOptions;
+NSDictionary *MockPeripheralInitializeOptions;
 @implementation UIApplication
 + (instancetype)sharedApplication { static UIApplication *app; if (!app) app = [self new]; return app; }
 - (UIBackgroundTaskIdentifier)beginBackgroundTaskWithName:(NSString *)name expirationHandler:(void (^)(void))handler { return 1; }
@@ -35,7 +37,9 @@ COMMAND(readDescriptor) COMMAND(writeDescriptor) COMMAND(rssi)
 - (void)initialize:(CDVInvokedUrlCommand *)command {
     MockForegroundInitializeCalls++;
     MockForegroundInitializeState = centralManager.state;
+    MockForegroundInitializeOptions = command.arguments.firstObject;
 }
+- (void)initializePeripheral:(CDVInvokedUrlCommand *)command { MockPeripheralInitializeOptions = command.arguments.firstObject; }
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central { MockForegroundStateCallbacks++; }
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {}
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral advertisementData:(NSDictionary *)advertisementData RSSI:(NSNumber *)RSSI { MockForegroundDiscoveries++; }

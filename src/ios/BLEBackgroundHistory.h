@@ -15,5 +15,8 @@ typedef NS_ENUM(NSUInteger, BLEHistoryResult) {
 @end
 
 NSCalendar *BLEWatchHistoryCalendar(void);
+BOOL BLEWatchHistoryValidEndpoint(id url, id headers);
+NSArray<NSDictionary *> *BLEWatchHistoryReadings(NSArray<NSDictionary *> *records, NSTimeZone *phoneTimeZone,
+    NSDictionary *(^payload)(NSArray *values, NSString *date));
 NSArray<NSDictionary *> *BLEWatchHistoryPayloads(NSArray<NSDictionary *> *records, NSArray<NSString *> *valueKeys,
     NSString *serial, NSDictionary *metadata, NSTimeZone *phoneTimeZone);

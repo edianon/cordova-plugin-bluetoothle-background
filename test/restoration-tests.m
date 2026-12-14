@@ -2,18 +2,23 @@
 #import "BLEBackgroundBPHistory.h"
 #import "BLEBackgroundPOHistory.h"
 #import "BLEBackgroundStore.h"
+#import <objc/runtime.h>
 
 static NSUInteger checks;
 extern NSUInteger MockForegroundStateCallbacks;
 extern NSUInteger MockForegroundInitializeCalls;
 extern CBManagerState MockForegroundInitializeState;
 extern NSUInteger MockForegroundDiscoveries;
+extern NSDictionary *MockForegroundInitializeOptions;
+extern NSDictionary *MockPeripheralInitializeOptions;
 static void check(BOOL condition, NSString *message) { checks++; if (!condition) { NSLog(@"FAIL: %@", message); exit(1); } }
 @interface BLEBackgroundPlugin (Testing)
 + (instancetype)sharedPlugin;
 - (BOOL)bgInstallConfiguration:(NSDictionary *)configuration error:(NSError **)error;
 - (NSDictionary *)bgStatus;
 - (void)bgEnterForeground;
+- (void)bgEnterBackground;
+- (void)bgCreateManager;
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details;
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion;
 @end
@@ -80,10 +85,31 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) NSMutableArray *testEvents;
 @property(nonatomic) NSMutableArray *posts;
 @property(nonatomic) BOOL httpFailure;
+@property(nonatomic) BOOL deferIncidentReply;
+@property(nonatomic, copy) void (^incidentReply)(NSError *, NSInteger);
 @property(nonatomic) NSMutableArray *historyPosts;
 @property(nonatomic) NSMutableArray<NSNumber *> *historyStatuses;
 @property(nonatomic, copy) void (^historyReply)(NSError *, NSInteger);
 @property(nonatomic) BOOL deferHistoryReply;
+@property(nonatomic) NSMutableArray<NSURLRequest *> *stepRequests;
+@property(nonatomic) NSMutableArray<NSURLRequest *> *heartRateRequests;
+@property(nonatomic) NSDate *heartRateNotificationTime;
+@property(nonatomic) NSTimeZone *heartRatePhoneTimeZone;
+@property(nonatomic, copy) void (^heartRateReply)(NSData *, NSError *, NSInteger);
+@property(nonatomic) NSMutableArray<NSDictionary *> *stepRows;
+@property(nonatomic) BOOL failStepLookup;
+@property(nonatomic) BOOL failStepDelete;
+@property(nonatomic) BOOL failStepPost;
+@property(nonatomic) NSNumber *secondDeleteStatus;
+@property(nonatomic) NSInteger stepPostStatus;
+@property(nonatomic) NSString *stepPostBody;
+@property(nonatomic, copy) dispatch_block_t stepTimer;
+@property(nonatomic) NSUInteger stepTimerSeconds;
+@property(nonatomic) BOOL deferStepLookup;
+@property(nonatomic) BOOL deferStepVerification;
+@property(nonatomic, copy) void (^stepLookupReply)(NSData *, NSError *, NSInteger);
+@property(nonatomic) NSMutableArray<NSDictionary *> *uploadNotifications;
+@property(nonatomic) NSMutableArray<NSDictionary *> *watchDiagnostics;
 @property(nonatomic) FakeCentral *recreatedManager;
 @property(nonatomic) NSUInteger managerCreations;
 @property(nonatomic, copy) void (^settledState)(void);
@@ -97,7 +123,12 @@ static TestPlugin *launchPlugin;
 - (void)prepare:(NSDictionary *)saved store:(MemoryStore *)store central:(FakeCentral *)central {
     self.testEvents = [NSMutableArray array]; self.posts = [NSMutableArray array];
     self.historyPosts = [NSMutableArray array]; self.historyStatuses = [NSMutableArray array];
+    self.stepRequests = [NSMutableArray array];
+    self.heartRateRequests = [NSMutableArray array];
+    self.uploadNotifications = [NSMutableArray array];
+    self.watchDiagnostics = [NSMutableArray array];
     [self setValue:store forKey:@"bgStore"];
+    [self setValue:MemoryStore.new forKey:@"bgStepsTestStore"];
     [self setValue:saved.mutableCopy forKey:@"bgSaved"];
     [self setValue:[NSMutableSet set] forKey:@"bgDisconnecting"];
     [self setValue:[NSMutableSet set] forKey:@"bgRestoredToCancel"];
@@ -122,6 +153,12 @@ static TestPlugin *launchPlugin;
 }
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details { [self.testEvents addObject:@{@"event":event, @"details":details}]; }
 - (void)bgAfterManagerStateSettles:(void (^)(void))completion { self.settledState = completion; }
+- (NSDate *)bgHeartRateNotificationTime { return self.heartRateNotificationTime ?: NSDate.date; }
+- (NSTimeZone *)bgHeartRatePhoneTimeZone { return self.heartRatePhoneTimeZone ?: NSTimeZone.localTimeZone; }
+- (void)bgAfterStepsTestDelay:(NSUInteger)seconds completion:(dispatch_block_t)completion {
+    self.stepTimerSeconds = seconds;
+    self.stepTimer = completion;
+}
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion {
     if (reporting[@"body"][@"readings"]) {
         [self.historyPosts addObject:reporting];
@@ -132,7 +169,67 @@ static TestPlugin *launchPlugin;
         return;
     }
     [self.posts addObject:incident];
+    if (self.deferIncidentReply) { self.incidentReply = completion; return; }
     completion(self.httpFailure ? [NSError errorWithDomain:@"MockHTTP" code:503 userInfo:nil] : nil, self.httpFailure ? 503 : 200);
+}
+- (void)bgSendRequest:(NSURLRequest *)request stepReplacement:(BOOL)stepReplacement
+    completion:(void (^)(NSData *, NSError *, NSInteger))completion {
+    if ([request.URL.path isEqual:@"/heart-rate"]) {
+        check(!stepReplacement, @"heart-rate upload uses the standard request transport");
+        [self.heartRateRequests addObject:request];
+        self.heartRateReply = completion;
+        return;
+    }
+    check(stepReplacement, @"step REST calls stay in the optional workflow");
+    [self.stepRequests addObject:request];
+    if ([request.HTTPMethod isEqual:@"GET"]) {
+        BOOL verifying = [[self.stepRequests valueForKey:@"HTTPMethod"] containsObject:@"POST"];
+        if (self.deferStepLookup || (verifying && self.deferStepVerification)) { self.stepLookupReply = completion; return; }
+        if (self.failStepLookup) {
+            completion(nil, [NSError errorWithDomain:@"MockHTTP" code:503 userInfo:nil], 503);
+            return;
+        }
+        NSURLComponents *url = [NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:NO];
+        NSString *date = nil;
+        for (NSURLQueryItem *item in url.queryItems) {
+            if ([item.name isEqual:@"start_date"]) date = item.value;
+        }
+        check(date.length > 0, @"step lookup uses the upload midnight");
+        if (!self.stepRows) self.stepRows = [@[
+            @{@"date":date, @"deviceSerial":@"bpwcbbf612f15f3", @"readingId":@"matching", @"value":@124},
+            @{@"date":date, @"deviceSerial":@"other-serial", @"readingId":@"other-device"},
+            @{@"date":@"2000-01-01T00:00:00Z", @"deviceSerial":@"bpwcbbf612f15f3", @"readingId":@"other-day"}
+        ] mutableCopy];
+        if (self.secondDeleteStatus && !verifying)
+            [self.stepRows addObject:@{@"date":date, @"deviceSerial":@"bpwcbbf612f15f3", @"readingId":@"second"}];
+        NSDictionary *response = @{@"data":self.stepRows};
+        completion([NSJSONSerialization dataWithJSONObject:response options:0 error:NULL], nil, 200);
+    } else if ([request.HTTPMethod isEqual:@"DELETE"]) {
+        NSInteger status = [request.URL.lastPathComponent isEqual:@"second"] ? self.secondDeleteStatus.integerValue : 204;
+        if (self.failStepDelete) status = 0;
+        NSError *error = status == 0 ? [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil] : nil;
+        if (status == 204) {
+            for (NSDictionary *row in self.stepRows.copy)
+                if ([row[@"readingId"] isEqual:request.URL.lastPathComponent]) [self.stepRows removeObject:row];
+        }
+        completion(nil, error, status);
+    } else {
+        if (!self.failStepPost && !self.stepPostBody) {
+            NSDictionary *body = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:NULL];
+            NSDictionary *reading = [body[@"readings"] firstObject];
+            [self.stepRows addObject:@{@"date":reading[@"date"], @"deviceSerial":reading[@"serial"],
+                @"readingId":@"new-reading", @"value":reading[@"readingValue"][@"steps"]}];
+        }
+        NSInteger status = self.stepPostStatus ?: 204;
+        completion([self.stepPostBody dataUsingEncoding:NSUTF8StringEncoding], nil, self.failStepPost ? 503 : status);
+    }
+}
+- (void)bgPostUploadNotification:(NSDictionary *)message type:(NSString *)type {
+    [self.uploadNotifications addObject:@{@"type":type, @"message":message}];
+}
+- (void)bgPostLocalNotification:(NSDictionary *)message identifier:(NSString *)identifier {
+    FakePeripheral *watch = [self valueForKey:@"bgPeripheral"];
+    [self.watchDiagnostics addObject:@{@"identifier":identifier, @"message":message, @"writesAtAlert":@(watch.writes.count)}];
 }
 @end
 static NSDictionary *savedState(void) {
@@ -183,6 +280,432 @@ static void notifyHistory(TestPlugin *plugin, FakePeripheral *device, NSData *da
     receive(plugin, device);
 }
 
+static void testWatchDiagnostics(void) {
+    for (NSNumber *enabled in @[@NO, @YES]) {
+        UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+        NSMutableDictionary *state = historyState().mutableCopy;
+        NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+        options[@"diagnosticWatchNotifications"] = enabled;
+        state[@"urionBPHistory"] = options;
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(YES);
+        TestPlugin *plugin = [TestPlugin new];
+        [plugin prepare:state store:[MemoryStore new] central:manager];
+        restore(plugin, manager, device);
+
+        NSMutableData *changed = [bpPacket(0x73, 4, 0) mutableCopy];
+        ((uint8_t *)changed.mutableBytes)[15] = 0;
+        notifyHistory(plugin, device, [changed subdataWithRange:NSMakeRange(0, 8)]);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(plugin.watchDiagnostics.count == 0, @"partial characteristic value does not alert");
+        NSMutableData *bundle = [changed subdataWithRange:NSMakeRange(8, 8)].mutableCopy;
+        [bundle appendData:bpPacket(0x14, 102, 115)];
+        [bundle appendData:bpPacket(0x51, 0, 0)];
+        [bundle appendData:bpPacket(0x51, 1, 0)];
+        notifyHistory(plugin, device, bundle);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(plugin.historyPosts.count == 0 && plugin.watchDiagnostics.count == (enabled.boolValue ? 2 : 0),
+            @"opt-in alerts display only watch frames without requiring a read or upload");
+        if (enabled.boolValue) {
+            NSDictionary *diagnostic = plugin.watchDiagnostics.firstObject;
+            check([diagnostic[@"message"][@"title"] isEqual:@"Watch notification received (test)"] &&
+                [diagnostic[@"message"][@"body"] isEqual:@"73 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00"],
+                @"the iOS diagnostic shows the whole frame including the invalid checksum");
+            check(![diagnostic[@"identifier"] isEqual:plugin.watchDiagnostics.lastObject[@"identifier"]] &&
+                [plugin.watchDiagnostics.lastObject[@"message"][@"body"] hasPrefix:@"51 00 "],
+                @"the bundled empty SOS gets its own notification");
+        }
+        notifyHistory(plugin, device, bpPacket(0x37, 0, 0));
+        UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(plugin.watchDiagnostics.count == (enabled.boolValue ? 2 : 0), @"queued diagnostics are suppressed after foregrounding");
+    }
+}
+
+static void testBackgroundSOSAlerts(void) {
+    for (NSNumber *status in @[@201, @503, @500, @0]) {
+        NSMutableDictionary *state = savedState().mutableCopy;
+        NSMutableDictionary *configuration = [state[@"configuration"] mutableCopy];
+        configuration[@"packetLength"] = @16;
+        configuration[@"rules"] = @[@{@"id":@"sos", @"match":@{@"offset":@0, @"bytes":@[@0x51]},
+            @"acknowledgement":@{@"mode":@"echo"}}];
+        state[@"configuration"] = configuration;
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(YES);
+        TestPlugin *plugin = [TestPlugin new];
+        [plugin prepare:state store:[MemoryStore new] central:manager];
+        NSMutableDictionary *session = [state[@"session"] mutableCopy];
+        NSDictionary *unavailable = @{@"title":@"Watch SOS", @"body":@"SOS alert sent but service is not yet available"};
+        session[@"localNotifications"] = @{@"diagnosticUrionFrames":@YES,
+            @"incidentDelivery":@{@"title":@"Watch SOS sent", @"body":@"The server received the SOS report from your watch."},
+            @"incidentDeliveryUnavailable":unavailable};
+        UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+        CDVInvokedUrlCommand *setSession = [[CDVInvokedUrlCommand alloc] initWithArguments:@[session]
+            callbackId:@"setSession" className:@"BluetoothLePlugin" methodName:@"backgroundSetSession"];
+        [plugin backgroundSetSession:setSession];
+        UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+        restore(plugin, manager, device);
+        plugin.deferIncidentReply = YES;
+        notifyHistory(plugin, device, bpPacket(0x51, 0, 0));
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(device.writes.count == 1 && [device.writes.firstObject isEqualToData:bpPacket(0x51, 0, 0)] &&
+            plugin.posts.count == 1, @"SOS ACK and POST still work without configured history");
+        check(plugin.watchDiagnostics.count == 1 && [plugin.watchDiagnostics.firstObject[@"message"][@"body"] hasPrefix:@"51 00 "],
+            @"raw SOS receipt appears before HTTP completion");
+        void (^reply)(NSError *, NSInteger) = plugin.incidentReply;
+        plugin.incidentReply = nil;
+        NSError *error = status.integerValue == 201 ? nil : [NSError errorWithDomain:@"MockHTTP" code:status.integerValue userInfo:nil];
+        reply(error, status.integerValue);
+        BOOL showDeliveryAlert = status.integerValue == 201 || status.integerValue == 503;
+        check(plugin.watchDiagnostics.count == (showDeliveryAlert ? 2 : 1), @"only 2xx and 503 produce a delivery alert");
+        if (!error) check([plugin.watchDiagnostics.lastObject[@"message"][@"title"] isEqual:@"Watch SOS sent"],
+            @"SOS success alert uses the configured message");
+        if (status.integerValue == 503) check([plugin.watchDiagnostics.lastObject[@"message"] isEqual:unavailable] &&
+            [plugin.testEvents.lastObject[@"event"] isEqual:@"delivery_failed"],
+            @"HTTP 503 shows the unavailable message and is still recorded as a failed delivery");
+    }
+}
+
+static NSData *stepPacket(uint8_t index) {
+    uint8_t bytes[16] = {7, index, 0, 0x26, 0x12, 0x02, 0, 0x10, 0xb8, 0, 168, 0, 0, 0x0c, 0x30, 0};
+    if (index == 1) bytes[14] = 1;
+    for (NSUInteger offset = 0; offset < 15; offset++) bytes[15] += bytes[offset];
+    return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
+
+static CDVInvokedUrlCommand *stepsCommand(NSDictionary *argument) {
+    return [[CDVInvokedUrlCommand alloc] initWithArguments:@[argument] callbackId:@"test" className:@"BluetoothLePlugin" methodName:@"test"];
+}
+
+static FakeCharacteristic *addWatchIdentity(FakePeripheral *device) {
+    FakeCharacteristic *systemID = [FakeCharacteristic new];
+    systemID.UUID = [CBUUID UUIDWithString:@"2A23"]; systemID.properties = CBCharacteristicPropertyRead;
+    uint8_t identity[] = {0xf3, 0x15, 0x2f, 0, 0, 0x61, 0xbf, 0xcb};
+    systemID.value = [NSData dataWithBytes:identity length:sizeof(identity)];
+    FakeService *information = [FakeService new];
+    information.UUID = [CBUUID UUIDWithString:@"180A"]; information.characteristics = @[systemID];
+    device.services = [device.services arrayByAddingObject:information];
+    return systemID;
+}
+
+static void testConnectionReadySteps(void) {
+    NSTimeZone *previousZone = NSTimeZone.defaultTimeZone;
+    [NSTimeZone setDefaultTimeZone:[NSTimeZone timeZoneWithName:@"Asia/Manila"]];
+    for (NSString *mode in @[@"success", @"overlap", @"off", @"wrongAccount", @"suspend", @"disconnect", @"logout",
+        @"noBaseline", @"overlapNoBaseline", @"deleteFailure", @"verifyFailure", @"staleValue", @"duplicate", @"partialPage", @"handoff",
+        @"delay", @"delayBeforeReady", @"delayWatch", @"delayCancel",
+        @"relaunched", @"delayRelaunched", @"relaunchedInactive", @"relaunchedExpired", @"relaunchedForeground", @"relaunchedWrongSession"]) {
+        NSMutableDictionary *state = historyState().mutableCopy;
+        NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+        options[@"steps"] = @{@"readingType":@"step-reading", @"historyUrl":@"https://example.invalid/history",
+            @"historyHeaders":@{@"X-Auth-Token":@"lookup-token"}};
+        options[@"uploadNotifications"] = @{@"steps":@{@"title":@"Uploaded", @"body":@"Steps uploaded"}};
+        state[@"urionBPHistory"] = options;
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(NO);
+        FakeCharacteristic *systemID = addWatchIdentity(device);
+        manager.cached = @[device];
+        MemoryStore *store = MemoryStore.new;
+        MemoryStore *testStore = MemoryStore.new;
+        TestPlugin *plugin = TestPlugin.new;
+        [plugin prepare:state store:store central:manager];
+        [plugin setValue:testStore forKey:@"bgStepsTestStore"];
+        [plugin setValue:MemoryStore.new forKey:@"bgHistoryStore"];
+        UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+        if (![mode isEqual:@"off"]) {
+            NSDictionary *session = [mode isEqual:@"wrongAccount"] ? @{@"accountId":@"other"} : state[@"session"];
+            NSMutableDictionary *arm = session.mutableCopy;
+            if ([mode hasPrefix:@"delay"]) arm[@"delaySeconds"] = @60;
+            [plugin backgroundArmUrionStepsTest:stepsCommand(arm)];
+            check(store.state == nil && testStore.state == nil && device.writes.count == 0 && manager.connects == 0,
+                @"arming alone does not persist anything or use Bluetooth");
+        }
+        if ([mode isEqual:@"suspend"]) [plugin backgroundStop:stepsCommand(@{@"disarm":@NO})];
+        UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+        [plugin bgEnterBackground];
+        if ([mode hasPrefix:@"delay"]) check(plugin.stepTimer && plugin.stepTimerSeconds == 60, @"one-minute timer is scheduled on background entry");
+        if ([[mode lowercaseString] containsString:@"relaunched"]) {
+            check(testStore.state != nil && device.state == CBPeripheralStateConnecting,
+                @"the one-shot is saved before Core Bluetooth can relaunch the app");
+            NSMutableDictionary *savedTest = testStore.state.mutableCopy;
+            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+            if ([mode isEqual:@"delayRelaunched"]) savedTest[@"due"] = @(now + 20);
+            if ([mode isEqual:@"relaunchedExpired"]) savedTest[@"expiresAt"] = @(now - 1);
+            if ([mode isEqual:@"relaunchedWrongSession"]) savedTest[@"session"] = @{@"accountId":@"other"};
+            testStore.state = savedTest;
+            plugin.stepTimer = nil;
+            plugin = TestPlugin.new;
+            [plugin prepare:state store:store central:manager];
+            [plugin setValue:MemoryStore.new forKey:@"bgHistoryStore"];
+            [plugin setValue:testStore forKey:@"bgStepsTestStore"];
+            launchPlugin = plugin;
+            if ([mode isEqual:@"relaunchedForeground"]) UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+            if ([mode isEqual:@"relaunchedInactive"]) UIApplication.sharedApplication.applicationState = UIApplicationStateInactive;
+            [TestPlugin restoreAtLaunch:nil];
+            launchPlugin = nil;
+            if ([mode isEqual:@"relaunchedForeground"]) {
+                check(!testStore.state && device.writes.count == 0, @"a direct foreground launch clears the pending one-shot");
+                continue;
+            }
+            restore(plugin, manager, device);
+            if ([mode isEqual:@"delayRelaunched"]) check(plugin.stepTimer && plugin.stepTimerSeconds == 20,
+                @"the background relaunch waits the remainder of the original minute");
+        }
+        if ([mode isEqual:@"delayBeforeReady"]) plugin.stepTimer();
+        device.state = CBPeripheralStateConnected;
+        [plugin centralManager:(id)manager didConnectPeripheral:(id)device];
+        check(device.writes.count == 0 && device.subscriptions == 1, @"test waits for native subscription");
+        FakeCharacteristic *notify = ((FakeService *)device.services[0]).characteristics[0];
+        FakeCharacteristic *write = ((FakeService *)device.services[0]).characteristics[1];
+        notify.notifying = YES;
+        NSString *serial = @"bpwcbbf612f15f3";
+        [plugin peripheral:(id)device didUpdateNotificationStateForCharacteristic:(id)notify error:nil];
+        [plugin peripheral:(id)device didUpdateNotificationStateForCharacteristic:(id)notify error:nil];
+        check(device.lastRead == systemID, @"native reader requests the watch System ID");
+        [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+        check(plugin.watchDiagnostics.count == 0, @"arming and starting BP do not announce a step read");
+        if ([mode isEqual:@"relaunched"]) check(testStore.state != nil, @"the request stays recoverable while BP uses the queue");
+        if ([mode isEqual:@"disconnect"] || [mode isEqual:@"logout"]) {
+            if ([mode isEqual:@"disconnect"]) {
+                device.state = CBPeripheralStateDisconnected;
+                [plugin centralManager:(id)manager didDisconnectPeripheral:(id)device error:nil];
+                device.state = CBPeripheralStateConnected;
+                [plugin centralManager:(id)manager didConnectPeripheral:(id)device];
+                [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+            } else [plugin backgroundSetSession:stepsCommand(@{})];
+        }
+        BOOL overlap = [mode isEqual:@"overlap"] || [mode isEqual:@"overlapNoBaseline"] || [mode isEqual:@"delayWatch"];
+        if (overlap) notifyHistory(plugin, device, bpPacket(0x73, 4, 0));
+        notifyHistory(plugin, device, bpPacket(0x14, UINT32_MAX, 0));
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        if ([mode isEqual:@"delayCancel"]) {
+            [plugin bgEnterForeground];
+            plugin.stepTimer();
+            check(device.writes.count == 1 && !plugin.stepRequests.count && plugin.watchDiagnostics.count == 0,
+                @"foreground handoff invalidates a waiting timer without a start alert");
+            continue;
+        }
+        if ([mode isEqual:@"delay"] || [mode isEqual:@"delayRelaunched"]) {
+            check(device.writes.count == 1 && !plugin.stepRequests.count && plugin.watchDiagnostics.count == 0,
+                @"ready watch waits for timer before announcing or requesting steps");
+            plugin.stepTimer();
+        }
+        if ([mode isEqual:@"relaunchedInactive"]) {
+            check(device.writes.count == 1 && plugin.watchDiagnostics.count == 0, @"an inactive launch waits to enter the background");
+            UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+            [plugin bgEnterBackground];
+        }
+        if ([mode isEqual:@"delayWatch"]) plugin.stepTimer();
+        if ([@[@"off", @"wrongAccount", @"suspend", @"disconnect", @"logout", @"relaunchedExpired", @"relaunchedWrongSession"] containsObject:mode]) {
+            check(![device.writes containsObject:bpPacket(7, 0, 0)] && !plugin.stepRequests.count &&
+                plugin.watchDiagnostics.count == 0 && !testStore.state,
+                @"no step read or start alert after cancellation or without valid opt-in");
+            continue;
+        }
+        check(device.writes.count == 2 && [device.writes.lastObject isEqual:bpPacket(7, 0, 0)], @"test uses one serialized day-zero read behind BP");
+        NSString *startBody = @"The connection-ready test triggered the step read.";
+        if ([mode hasPrefix:@"delay"]) startBody = @"The 60-second timer triggered the step read.";
+        if ([mode isEqual:@"delayWatch"]) startBody = @"A watch notification (73 04) triggered the step read.";
+        NSDictionary *startAlert = plugin.watchDiagnostics.firstObject;
+        check(plugin.watchDiagnostics.count == 1 && [startAlert[@"writesAtAlert"] isEqual:@1] &&
+            [startAlert[@"message"] isEqual:@{@"title":@"Watch step test starting", @"body":startBody}],
+            @"one trigger-specific notification is submitted immediately before the 0x07 write");
+        check(!testStore.state, @"consumption removes the saved request before a later relaunch can replay it");
+        if (overlap) notifyHistory(plugin, device, bpPacket(0x73, 4, 0));
+        BOOL empty = [mode isEqual:@"noBaseline"] || [mode isEqual:@"overlapNoBaseline"];
+        NSString *midnight = @"2026-12-01T16:00:00.000000Z";
+        plugin.stepRows = [@[
+            @{@"date":@"2026-12-01T16:00:00.000001Z", @"deviceSerial":serial, @"readingId":@"off-by-microsecond"},
+            @{@"date":midnight, @"deviceSerial":@"other", @"readingId":@"other-watch"}
+        ] mutableCopy];
+        if (!empty) [plugin.stepRows addObject:@{@"date":midnight, @"deviceSerial":serial, @"readingId":@"old", @"value":@100}];
+        plugin.failStepDelete = [mode isEqual:@"deleteFailure"];
+        plugin.deferStepLookup = [mode isEqual:@"handoff"];
+        plugin.deferStepVerification = [@[@"verifyFailure", @"staleValue", @"duplicate", @"partialPage"] containsObject:mode];
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        notifyHistory(plugin, device, stepPacket(0));
+        notifyHistory(plugin, device, stepPacket(1));
+        if ([mode isEqual:@"handoff"]) {
+            [plugin bgEnterForeground];
+            plugin.stepLookupReply([NSJSONSerialization dataWithJSONObject:@{@"data":plugin.stepRows} options:0 error:NULL], nil, 200);
+            plugin.stepLookupReply = nil;
+        }
+        NSArray *methods = [plugin.stepRequests valueForKey:@"HTTPMethod"];
+        if ([mode isEqual:@"handoff"] || [mode isEqual:@"noBaseline"]) {
+            check([methods isEqual:@[@"GET"]], @"a cancelled or missing baseline cannot trigger a test mutation");
+            continue;
+        }
+        if ([mode isEqual:@"overlapNoBaseline"]) {
+            check([methods isEqual:@[@"GET", @"POST"]] && plugin.uploadNotifications.count == 1, @"real first-of-day upload survives a missing test baseline");
+            continue;
+        }
+        check([plugin.stepRequests[1].URL.path isEqual:@"/reading/old"], @"DELETE targets the exact matched reading ID");
+        if (plugin.failStepDelete) {
+            check([methods isEqual:@[@"GET", @"DELETE"]] && [plugin.testEvents.lastObject[@"details"][@"stage"] isEqual:@"delete"] &&
+                !plugin.testEvents.lastObject[@"details"][@"status"], @"test stops after DELETE without a response");
+            continue;
+        }
+        check([methods isEqual:@[@"GET", @"DELETE", @"POST", @"GET"]] && [plugin.stepRequests.firstObject.URL isEqual:plugin.stepRequests.lastObject.URL],
+            @"one replacement followed by a read-only lookup at the same instant");
+        NSMutableDictionary *query = [NSMutableDictionary dictionary];
+        for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:plugin.stepRequests.firstObject.URL resolvingAgainstBaseURL:NO].queryItems)
+            query[item.name] = item.value;
+        check([query[@"metric"] isEqual:@"Activity Steps"] && [query[@"start_date"] isEqual:@"2026-12-01T16:00:00.000Z"] &&
+            [query[@"end_date"] isEqual:query[@"start_date"]] && [[plugin.stepRequests.firstObject valueForHTTPHeaderField:@"X-Auth-Token"] isEqual:@"lookup-token"] &&
+            [[plugin.stepRequests[1] valueForHTTPHeaderField:@"X-Auth-Token"] isEqual:@"mock-token"], @"real requests use watch midnight and the host's distinct headers");
+        check(plugin.uploadNotifications.count == 1 && plugin.stepRows.count == 3 &&
+            [plugin.stepRows.lastObject[@"value"] isEqual:@4280] && [plugin.stepRows.lastObject[@"date"] isEqual:@"2026-12-01T16:00:00.000Z"],
+            @"server model contains the updated midnight total and preserves unrelated rows");
+        if (plugin.deferStepVerification) {
+            NSInteger status = 200;
+            NSError *error = nil;
+            NSMutableDictionary *row = [plugin.stepRows.lastObject mutableCopy];
+            if ([mode isEqual:@"verifyFailure"]) {
+                status = 503;
+                error = [NSError errorWithDomain:@"MockHTTP" code:status userInfo:nil];
+            } else if ([mode isEqual:@"staleValue"]) row[@"value"] = @100;
+            else if ([mode isEqual:@"duplicate"]) [plugin.stepRows addObject:row];
+            [plugin.stepRows replaceObjectAtIndex:plugin.stepRows.count - 1 withObject:row];
+            NSMutableDictionary *response = [@{@"data":plugin.stepRows} mutableCopy];
+            if ([mode isEqual:@"partialPage"]) response[@"meta"] = @{@"total":@(plugin.stepRows.count + 1)};
+            plugin.stepLookupReply([NSJSONSerialization dataWithJSONObject:response options:0 error:NULL], error, status);
+            plugin.stepLookupReply = nil;
+            check([plugin.testEvents.lastObject[@"event"] isEqual:@"steps_history_stopped"] &&
+                [plugin.testEvents.lastObject[@"details"][@"stage"] isEqual:@"verify"] &&
+                [plugin.testEvents.lastObject[@"details"][@"status"] isEqual:@(status)] &&
+                ![[plugin.watchDiagnostics valueForKeyPath:@"message.title"] containsObject:@"Step replacement verified"],
+                @"readback failure cannot confirm replacement or repeat mutations");
+            continue;
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(plugin.watchDiagnostics.count == 2, @"one start and one verification alert even when triggers overlap");
+        NSString *trigger = @"background_connection_ready_test";
+        if ([mode hasPrefix:@"delay"]) trigger = @"background_delay_test";
+        if ([mode isEqual:@"delayWatch"]) trigger = @"watch_73_04";
+        check(device.writes.count == 2 && [plugin.testEvents.lastObject[@"details"][@"stage"] isEqual:@"verify"] &&
+            [plugin.testEvents.lastObject[@"details"][@"trigger"] isEqual:trigger] &&
+            [plugin.testEvents.lastObject[@"details"][@"matchedRows"] isEqual:@1], @"test verifies the result without queuing a second read");
+        check([plugin.watchDiagnostics.lastObject[@"message"][@"title"] isEqual:@"Step replacement verified"],
+            @"readback confirmation works independently of raw frame diagnostics");
+        if ([mode isEqual:@"success"]) {
+            NSArray *details = [plugin.testEvents valueForKey:@"details"];
+            check([details containsObject:@{@"stage":@"lookup", @"trigger":@"background_connection_ready_test", @"status":@200, @"matchedReadings":@1}] &&
+                [details containsObject:@{@"stage":@"delete", @"trigger":@"background_connection_ready_test", @"status":@204, @"matchedIndex":@1}],
+                @"diagnostics correlate the actual DELETE to its baseline match");
+            [plugin bgEnterForeground];
+            [plugin centralManager:(id)manager didDisconnectPeripheral:(id)device error:nil];
+            [plugin bgEnterBackground];
+            device.state = CBPeripheralStateConnected;
+            [plugin centralManager:(id)manager didConnectPeripheral:(id)device];
+            [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+            notifyHistory(plugin, device, bpPacket(0x14, UINT32_MAX, 0));
+            [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+            check(device.writes.count == 3 && plugin.stepRequests.count == 4, @"a second background visit runs only its normal BP history");
+        }
+    }
+    [NSTimeZone setDefaultTimeZone:previousZone];
+}
+
+static void testBackgroundSteps(void) {
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    for (NSString *mode in @[@"disabled", @"success", @"lookupFailure", @"deleteFailure", @"postFailure", @"handoff",
+        @"second400Duplicate", @"mixedErrors", @"secondNoResponse"]) {
+        NSMutableDictionary *state = historyState().mutableCopy;
+        state[@"localNotifications"] = @{@"diagnosticUrionFrames":@YES};
+        if (![mode isEqual:@"disabled"]) {
+            NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+            options[@"steps"] = @{@"readingType":@"steps-reading", @"historyUrl":@"https://example.invalid/history",
+                @"historyHeaders":@{@"x-auth-token":@"mock-token", @"App-Client-Key":@"mock-client"}};
+            options[@"uploadNotifications"] = @{@"steps":@{@"title":@"Watch upload", @"body":@"Steps uploaded"}};
+            state[@"urionBPHistory"] = options;
+        }
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(YES);
+        FakeCharacteristic *systemID = addWatchIdentity(device);
+        TestPlugin *plugin = [TestPlugin new];
+        [plugin prepare:state store:[MemoryStore new] central:manager];
+        [plugin setValue:[MemoryStore new] forKey:@"bgHistoryStore"];
+        plugin.failStepLookup = [mode isEqual:@"lookupFailure"];
+        plugin.failStepDelete = [mode isEqual:@"deleteFailure"];
+        plugin.failStepPost = [mode isEqual:@"postFailure"];
+        plugin.deferStepLookup = [mode isEqual:@"handoff"];
+        if ([mode isEqual:@"second400Duplicate"] || [mode isEqual:@"mixedErrors"]) {
+            plugin.secondDeleteStatus = @400;
+            plugin.stepPostStatus = [mode isEqual:@"mixedErrors"] ? 200 : 409;
+            NSArray *errors = [mode isEqual:@"mixedErrors"] ? @[@{@"error":@"duplicate_reading"}, @{@"error":@"invalid"}] : @[@{@"error":@"duplicate_reading"}];
+            NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"rawResponse":@{@"errorFound":errors}} options:0 error:nil];
+            plugin.stepPostBody = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        }
+        if ([mode isEqual:@"secondNoResponse"]) plugin.secondDeleteStatus = @0;
+        restore(plugin, manager, device);
+        [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+        FakeCharacteristic *write = ((FakeService *)device.services[0]).characteristics[1];
+        NSData *changed = bpPacket(0x73, 4, 0);
+        notifyHistory(plugin, device, [changed subdataWithRange:NSMakeRange(0, 8)]);
+        NSMutableData *bundle = [changed subdataWithRange:NSMakeRange(8, 8)].mutableCopy;
+        [bundle appendData:changed];
+        [bundle appendData:bpPacket(0x14, UINT32_MAX, 0)];
+        notifyHistory(plugin, device, bundle);
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        if ([mode isEqual:@"disabled"]) {
+            check(device.writes.count == 1 && plugin.stepRequests.count == 0, @"native steps require explicit opt-in");
+            check([[plugin.watchDiagnostics valueForKeyPath:@"message.body"] containsObject:@"Background step upload is not configured."],
+                @"with diagnostics enabled, a valid trigger reports missing step configuration");
+            continue;
+        }
+        check(device.writes.count == 2 && [device.writes.lastObject isEqualToData:bpPacket(0x07, 0, 0)],
+            @"fragmented repeated steps notifications queue one day-zero request behind BP");
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        notifyHistory(plugin, device, stepPacket(1));
+        check(plugin.stepRequests.count == 0, @"step lookup waits for both frames");
+        notifyHistory(plugin, device, stepPacket(0));
+        check([plugin.stepRequests.firstObject.HTTPMethod isEqual:@"GET"] &&
+            [[plugin.stepRequests.firstObject valueForHTTPHeaderField:@"App-Client-Key"] isEqual:@"mock-client"],
+            @"native step lookup uses its configured headers");
+        if ([mode isEqual:@"handoff"]) {
+            [plugin bgEnterForeground];
+            plugin.stepLookupReply([@"{\"data\":[]}" dataUsingEncoding:NSUTF8StringEncoding], nil, 200);
+            plugin.stepLookupReply = nil;
+            check(plugin.stepRequests.count == 1 && plugin.historyPosts.count == 0, @"stale step lookup cannot delete or post after handoff");
+        } else if (plugin.secondDeleteStatus) {
+            NSArray *methods = [plugin.stepRequests valueForKey:@"HTTPMethod"];
+            NSArray *expected = plugin.secondDeleteStatus.integerValue ? @[@"GET",@"DELETE",@"DELETE",@"POST"] : @[@"GET",@"DELETE",@"DELETE"];
+            check([methods isEqual:expected] && [plugin.stepRequests[1].URL.lastPathComponent isEqual:@"matching"] &&
+                [plugin.stepRequests[2].URL.lastPathComponent isEqual:@"second"], @"two matched deletes continue on HTTP 400 and stop on a missing response");
+            if ([mode isEqual:@"second400Duplicate"]) check([plugin.testEvents.lastObject[@"details"][@"outcome"] isEqual:@"duplicate_reading"],
+                @"duplicate acknowledgement from an HTTP error body is recorded");
+        } else if (plugin.failStepLookup) {
+            check(plugin.stepRequests.count == 1, @"failed lookup cannot delete or upload");
+            check([[plugin.watchDiagnostics valueForKeyPath:@"message.body"] containsObject:@"Could not look up the existing step total. HTTP 503."],
+                @"lookup diagnostics show the HTTP status");
+        } else {
+            check(plugin.stepRequests.count >= 2 && [plugin.stepRequests[1].HTTPMethod isEqual:@"DELETE"] &&
+                [plugin.stepRequests[1].URL.lastPathComponent isEqual:@"matching"], @"delete uses exact timestamp and matching serial");
+            check(plugin.stepRequests.count == ([mode isEqual:@"deleteFailure"] ? 2 : 3), @"post follows successful deletion only");
+            if ([mode isEqual:@"success"]) {
+                NSDictionary *posted = [NSJSONSerialization JSONObjectWithData:plugin.stepRequests.lastObject.HTTPBody options:0 error:NULL];
+                NSDictionary *reading = [posted[@"readings"] firstObject];
+                check([reading[@"readingType"] isEqual:@"steps-reading"] && [reading[@"value"] isEqual:@[@4280, @65704, @3120]],
+                    @"native upload uses the opted-in step type and paired summary values");
+            } else {
+                NSString *reason = plugin.failStepDelete ? @"No HTTP response to the step deletion." :
+                    @"Could not upload the step total. HTTP 503.";
+                check([[plugin.watchDiagnostics valueForKeyPath:@"message.body"] containsObject:reason],
+                    @"step diagnostics distinguish deletion from upload failure");
+            }
+        }
+        NSArray *expectedNotifications = ([mode isEqual:@"success"] || [mode isEqual:@"second400Duplicate"]) ? @[
+            @{@"type":@"steps", @"message":@{@"title":@"Watch upload", @"body":@"Steps uploaded"}}
+        ] : @[];
+        check([plugin.uploadNotifications isEqualToArray:expectedNotifications], @"steps confirm only a completed background upload");
+        check(![[plugin.watchDiagnostics valueForKeyPath:@"message.title"] containsObject:@"Watch step test starting"],
+            @"routine watch notifications do not announce a test read");
+    }
+}
+
 static void testHistoryPackets(void) {
     BLEBackgroundBPHistory *history = [[BLEBackgroundBPHistory alloc] initWithSerial:@"bpw123" afterTimestamp:1];
     NSData *request = [history beginPage];
@@ -228,11 +751,186 @@ static void testHistoryTimeZones(void) {
     }
 }
 
+static void testAdvertisedHistorySerial(void) {
+    NSMutableDictionary *state = historyState().mutableCopy;
+    NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+    options[@"iosSerialSource"] = @"manufacturerData";
+    state[@"urionBPHistory"] = options;
+
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    FakeCentral *manager = central();
+    FakePeripheral *watch = peripheral(YES);
+    TestPlugin *plugin = TestPlugin.new;
+    [plugin prepare:state store:MemoryStore.new central:manager];
+    restore(plugin, manager, watch);
+    check(watch.discoveries == 0 && !watch.lastRead && watch.writes.count == 0 &&
+        [plugin.testEvents.lastObject[@"event"] isEqual:@"bp_history_serial_missing"],
+        @"advertisement mode waits for a serial without reading System ID");
+    notifyHistory(plugin, watch, bpPacket(0x73, 2, 0));
+    check(watch.writes.count == 0 && plugin.historyPosts.count == 0, @"BP waits for an advertised serial");
+    notifyHistory(plugin, watch, bpPacket(0x42, 0, 0));
+    check(watch.writes.count == 1 && ((const uint8_t *)[watch.writes[0] bytes])[0] == 0x42 && plugin.posts.count == 1,
+        @"missing BP identity leaves SOS acknowledgement and delivery working");
+
+    UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+    manager = central();
+    watch = peripheral(YES);
+    MemoryStore *store = MemoryStore.new;
+    plugin = TestPlugin.new;
+    [plugin prepare:state store:store central:manager];
+    uint8_t bytes[] = {0x34, 0x12, 0xfe, 0xe7, 0xcb, 0xbf, 0x61, 0x2f, 0x15, 0xf3};
+    NSDictionary *advertisement = @{CBAdvertisementDataManufacturerDataKey:[NSData dataWithBytes:bytes length:sizeof(bytes)]};
+    FakePeripheral *other = peripheral(YES);
+    other.identifier = NSUUID.UUID;
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)other advertisementData:advertisement RSSI:@(-50)];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch
+        advertisementData:@{CBAdvertisementDataManufacturerDataKey:[NSData dataWithBytes:bytes length:9]} RSSI:@(-50)];
+    check(store.state == nil, @"short advertisements and other peripherals cannot set the serial");
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:advertisement RSSI:@(-50)];
+    NSString *serial = @"bpwcbbf612f15f3";
+    check([store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial],
+        @"captures the MAC in foreground byte order and persists it for the selected watch");
+
+    NSMutableDictionary *refreshedSession = [state[@"session"] mutableCopy];
+    refreshedSession[@"expiresAt"] = @4000000001;
+    [plugin backgroundSetSession:stepsCommand(refreshedSession)];
+    options[@"session"] = refreshedSession;
+    [plugin backgroundSetUrionBPHistory:stepsCommand(options)];
+    check([store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial] &&
+        [store.state[@"urionBPHistory"][@"session"] isEqual:refreshedSession],
+        @"refreshing the same account and watch credentials retains the observed serial");
+
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    manager = central();
+    watch = peripheral(YES);
+    plugin = TestPlugin.new;
+    [plugin prepare:store.state store:store central:manager];
+    [plugin setValue:MemoryStore.new forKey:@"bgHistoryStore"];
+    restore(plugin, manager, watch);
+    check(watch.discoveries == 0 && !watch.lastRead && watch.writes.count == 1 &&
+        ((const uint8_t *)[watch.writes[0] bytes])[0] == 0x14,
+        @"a relaunched plugin requests BP history without System ID or a fresh advertisement");
+    notifyHistory(plugin, watch, bpPacket(0x14, 102, 115));
+    notifyHistory(plugin, watch, bpPacket(0x14, UINT32_MAX, 0));
+    [plugin peripheral:(id)watch didWriteValueForCharacteristic:((FakeService *)watch.services[0]).characteristics[1] error:nil];
+    NSDictionary *reading = [plugin.historyPosts.firstObject[@"body"][@"readings"] firstObject];
+    check([reading[@"serial"] isEqual:serial], @"native BP upload uses the advertisement-derived serial");
+
+    [plugin backgroundSetSession:stepsCommand(@{@"accountId":@"other-patient", @"expiresAt":@4000000000})];
+    check(!store.state[@"urionBPHistory"], @"account change clears the saved serial and upload configuration");
+
+    UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+    manager = central();
+    watch = peripheral(YES);
+    store = MemoryStore.new;
+    plugin = TestPlugin.new;
+    NSDictionary *legacy = historyState();
+    [plugin prepare:legacy store:store central:manager];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:advertisement RSSI:@(-50)];
+    check(store.state == nil, @"legacy hosts do not persist an advertisement serial");
+    options[@"session"] = legacy[@"session"];
+    [plugin backgroundSetUrionBPHistory:stepsCommand(options)];
+    check([store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial],
+        @"a scan result received before the opt-in is saved when the history options arrive");
+}
+
+static void testAdvertisedSerialRecoveryEdges(void) {
+    NSMutableDictionary *state = historyState().mutableCopy;
+    NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+    options[@"iosSerialSource"] = @"manufacturerData";
+    NSString *serial = @"bpw112233445566";
+    uint8_t bytes[] = {0x34, 0x12, 0xfe, 0xe7, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    NSDictionary *advertisement = @{CBAdvertisementDataManufacturerDataKey:[NSData dataWithBytes:bytes length:sizeof(bytes)]};
+    UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+    FakeCentral *manager = central();
+    FakePeripheral *watch = peripheral(YES);
+    MemoryStore *store = MemoryStore.new;
+    TestPlugin *plugin = TestPlugin.new;
+    [plugin prepare:@{@"session":state[@"session"]} store:store central:manager];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:@{} RSSI:@(-50)];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:advertisement RSSI:@(-50)];
+    FakePeripheral *otherWatch = peripheral(YES);
+    otherWatch.identifier = NSUUID.UUID;
+    uint8_t otherBytes[] = {0x34, 0x12, 0xfe, 0xe7, 1, 2, 3, 4, 5, 6};
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)otherWatch
+        advertisementData:@{CBAdvertisementDataManufacturerDataKey:[NSData dataWithBytes:otherBytes length:sizeof(otherBytes)]} RSSI:@(-50)];
+    check(store.state == nil, @"an unarmed watch observation stays in memory");
+    [plugin backgroundConfigure:stepsCommand(state[@"configuration"])];
+    [plugin backgroundStart:stepsCommand(@{})];
+    [plugin backgroundSetUrionBPHistory:stepsCommand(options)];
+    check([store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial],
+        @"arming after a scan selects the correct earlier manufacturer payload even after another watch advertises");
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:@{} RSSI:@(-50)];
+    check([store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial],
+        @"a later advertisement without manufacturer data preserves the saved serial");
+
+    manager = central();
+    store = MemoryStore.new;
+    plugin = TestPlugin.new;
+    [plugin prepare:@{@"session":state[@"session"]} store:store central:manager];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:advertisement RSSI:@(-50)];
+    NSDictionary *newSession = @{@"accountId":@"other-patient", @"expiresAt":@4000000000};
+    [plugin backgroundSetSession:stepsCommand(newSession)];
+    NSMutableDictionary *newConfiguration = [state[@"configuration"] mutableCopy];
+    newConfiguration[@"restoration"] = newSession;
+    NSMutableDictionary *newOptions = options.mutableCopy;
+    newOptions[@"session"] = newSession;
+    [plugin backgroundConfigure:stepsCommand(newConfiguration)];
+    [plugin backgroundStart:stepsCommand(@{})];
+    [plugin backgroundSetUrionBPHistory:stepsCommand(newOptions)];
+    check(store.state[@"urionBPHistory"] && !store.state[@"urionBPHistory"][@"advertisedSerial"],
+        @"an account change clears unpersisted advertisements even when the same peripheral is armed");
+
+    // The BLE connection can start before a second advertisement gives storage another chance.
+    state[@"urionBPHistory"] = options;
+    manager = central();
+    watch = peripheral(YES);
+    store = MemoryStore.new;
+    store.fail = YES;
+    plugin = TestPlugin.new;
+    [plugin prepare:state store:store central:manager];
+    [plugin setValue:MemoryStore.new forKey:@"bgHistoryStore"];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)watch advertisementData:advertisement RSSI:@(-50)];
+    check(!store.state && [plugin.testEvents.lastObject[@"event"] isEqual:@"bp_history_serial_save_failed"],
+        @"a failed serial save is observable while the advertisement remains in memory");
+    store.fail = NO;
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    restore(plugin, manager, watch);
+    check(watch.writes.count == 1 && !watch.lastRead && [store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial],
+        @"background history retries serial persistence even if the watch stopped advertising");
+
+    // A native host default also covers a stored pre-upgrade configuration.
+    Method infoMethod = class_getInstanceMethod(NSBundle.class, @selector(objectForInfoDictionaryKey:));
+    IMP originalInfo = method_getImplementation(infoMethod);
+    IMP overrideInfo = imp_implementationWithBlock(^id(NSBundle *bundle, NSString *key) {
+        if ([key isEqual:@"BLEBackgroundUrionSerialFromManufacturerData"]) return @YES;
+        return ((id (*)(id, SEL, id))originalInfo)(bundle, @selector(objectForInfoDictionaryKey:), key);
+    });
+    method_setImplementation(infoMethod, overrideInfo);
+    @try {
+        manager = central();
+        watch = peripheral(YES);
+        FakeCharacteristic *legacyID = addWatchIdentity(watch);
+        plugin = TestPlugin.new;
+        [plugin prepare:historyState() store:MemoryStore.new central:manager];
+        restore(plugin, manager, watch);
+        check(legacyID && !watch.lastRead && watch.writes.count == 0 &&
+            [plugin.testEvents.lastObject[@"event"] isEqual:@"bp_history_serial_missing"],
+            @"native recovery of old upload configuration does not read System ID when the host opts in");
+    } @finally {
+        method_setImplementation(infoMethod, originalInfo);
+        imp_removeBlock(overrideInfo);
+    }
+}
+
 static void testBackgroundHistory(void) {
     UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
     NSString *serial = @"bpwcbbf612f15f3";
     for (NSString *mode in @[@"success", @"probeFailure", @"batchFailure", @"sameSecond", @"accountMismatch", @"handoff"]) {
         NSMutableDictionary *state = historyState().mutableCopy;
+        NSMutableDictionary *bpOptions = [state[@"urionBPHistory"] mutableCopy];
+        bpOptions[@"uploadNotifications"] = @{@"bloodPressure":@{@"title":@"Watch upload", @"body":@"Blood pressure uploaded"}};
+        state[@"urionBPHistory"] = bpOptions;
         if ([mode isEqual:@"accountMismatch"]) {
             NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
             options[@"session"] = @{@"accountId":@"another-patient", @"expiresAt":@4000000000};
@@ -291,6 +989,7 @@ static void testBackgroundHistory(void) {
         }
         BOOL onePost = [mode isEqual:@"probeFailure"] || [mode isEqual:@"handoff"];
         check(plugin.historyPosts.count == (onePost ? 1 : 2), @"only a successful and current probe allows the batch");
+        check(plugin.uploadNotifications.count == 0, @"routine BP history never shows a local notification");
         NSInteger expectedCursor = [mode isEqual:@"success"] ? 102 : [mode isEqual:@"batchFailure"] ? 101 : 99;
         check([cursor.state[@"timestamps"][serial] integerValue] == expectedCursor, @"persist only the latest safely completed upload timestamp");
         if ([mode isEqual:@"success"]) {
@@ -303,6 +1002,12 @@ static void testBackgroundHistory(void) {
             check(device.writes.count == 2, @"new BP notification queues history behind the active SOS ACK");
             [plugin peripheral:(id)device didWriteValueForCharacteristic:((FakeService *)device.services[0]).characteristics[1] error:nil];
             check(device.writes.count == 3 && ((const uint8_t *)[device.writes[2] bytes])[0] == 0x14, @"new BP notification refreshes on the same connection");
+            [plugin peripheral:(id)device didWriteValueForCharacteristic:((FakeService *)device.services[0]).characteristics[1] error:nil];
+            notifyHistory(plugin, device, bpPacket(0x14, 104, 118));
+            notifyHistory(plugin, device, bpPacket(0x14, 103, 119));
+            notifyHistory(plugin, device, bpPacket(0x14, UINT32_MAX, 0));
+            check(plugin.historyPosts.count == 4 && plugin.uploadNotifications.count == 1 &&
+                [plugin.uploadNotifications.firstObject[@"type"] isEqual:@"bloodPressure"], @"two successful BP requests yield one confirmation");
         }
     }
 }
@@ -318,6 +1023,133 @@ static NSData *poPacket(uint8_t sequence, uint32_t sourceDay) {
     if (sequence == 3) { bytes[3] = 99; bytes[4] = 100; }
     for (NSUInteger i = 0; i < 15; i++) bytes[15] += bytes[i];
     return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
+
+static NSData *heartRatePacket(uint8_t sequence, uint32_t midnight, uint8_t latest) {
+    uint8_t bytes[16] = {0x15, sequence};
+    if (sequence == 0) { bytes[2] = 3; bytes[3] = 5; }
+    if (sequence == 1) {
+        for (NSUInteger i = 0; i < 4; i++) bytes[2 + i] = (uint8_t)(midnight >> (8 * i));
+        bytes[6] = 71;
+    }
+    if (sequence == 2) bytes[3] = latest; // Slot 10 at 00:50.
+    for (NSUInteger i = 0; i < 15; i++) bytes[15] += bytes[i];
+    return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
+
+static void testBackgroundHeartRate(void) {
+    NSTimeZone *phoneZone = [NSTimeZone timeZoneWithName:@"Asia/Kathmandu"];
+    NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
+    uint32_t midnight = (uint32_t)[iso dateFromString:@"2026-12-02T16:00:00Z"].timeIntervalSince1970;
+    uint32_t trigger = midnight + 75 * 60; // 23:00 in Kathmandu, 01:15 in Manila.
+    NSDictionary *hourlyOffsets = @{@"hourly00":@0, @"hourly01":@60, @"hourly02":@120, @"hourly03":@239, @"legacyHourly":@20};
+    for (NSString *mode in @[@"disabled", @"hourly00", @"hourly01", @"hourly02", @"hourly03", @"legacyHourly",
+            @"success", @"muted", @"duplicate", @"conflict", @"handoff"]) {
+        NSNumber *hourlyOffset = hourlyOffsets[mode];
+        BOOL legacyHourly = [mode isEqual:@"legacyHourly"];
+        uint32_t triggerTime = trigger + (hourlyOffset ? hourlyOffset.unsignedIntValue : 5 * 60);
+        UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+        NSMutableDictionary *state = historyState().mutableCopy;
+        BOOL muted = [mode isEqual:@"muted"];
+        if (muted) state[@"localNotifications"] = @{@"mutedUploads":@[@"heartRate"]};
+        NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
+        if (![mode isEqual:@"disabled"]) {
+            NSMutableDictionary *heartRate = [@{@"url":@"https://example.invalid/heart-rate",
+                @"headers":@{@"x-auth-token":@"mock-token", @"App-Client-Key":@"mock-key"}} mutableCopy];
+            if (legacyHourly) heartRate[@"atStartOfHourOnly"] = @YES;
+            else if (hourlyOffset) heartRate[@"hourlyWindowLastMinute"] = @3;
+            options[@"heartRate"] = heartRate;
+            options[@"uploadNotifications"] = @{@"heartRate":@{@"title":@"Watch upload", @"body":@"Heart rate uploaded"}};
+        }
+        state[@"urionBPHistory"] = options;
+        FakeCentral *manager = central();
+        FakePeripheral *device = peripheral(YES);
+        FakeCharacteristic *systemID = [FakeCharacteristic new];
+        systemID.UUID = [CBUUID UUIDWithString:@"2A23"]; systemID.properties = CBCharacteristicPropertyRead;
+        uint8_t identity[] = {0xf3, 0x15, 0x2f, 0, 0, 0x61, 0xbf, 0xcb};
+        systemID.value = [NSData dataWithBytes:identity length:sizeof(identity)];
+        FakeService *information = [FakeService new];
+        information.UUID = [CBUUID UUIDWithString:@"180A"]; information.characteristics = @[systemID];
+        device.services = [device.services arrayByAddingObject:information];
+        TestPlugin *plugin = [TestPlugin new];
+        [plugin prepare:state store:[MemoryStore new] central:manager];
+        plugin.heartRatePhoneTimeZone = phoneZone;
+        [plugin setValue:MemoryStore.new forKey:@"bgHistoryStore"];
+        MemoryStore *cursor = MemoryStore.new;
+        [plugin setValue:cursor forKey:@"bgHeartRateHistoryStore"];
+        restore(plugin, manager, device);
+        [plugin peripheral:(id)device didUpdateValueForCharacteristic:(id)systemID error:nil];
+        FakeCharacteristic *write = ((FakeService *)device.services[0]).characteristics[1];
+        NSData *changed = bpPacket(0x73, 1, 0);
+        if (hourlyOffset || [mode isEqual:@"disabled"]) {
+            plugin.heartRateNotificationTime = [NSDate dateWithTimeIntervalSince1970:trigger - 1];
+            notifyHistory(plugin, device, changed);
+            plugin.heartRateNotificationTime = [NSDate dateWithTimeIntervalSince1970:trigger + (legacyHourly ? 60 : 240)];
+            notifyHistory(plugin, device, changed);
+        } else {
+            plugin.heartRateNotificationTime = [NSDate dateWithTimeIntervalSince1970:trigger + 5 * 60];
+            NSMutableData *corrupt = changed.mutableCopy;
+            ((uint8_t *)corrupt.mutableBytes)[15] ^= 1;
+            notifyHistory(plugin, device, corrupt);
+        }
+        BOOL queuedBehindBP = [mode isEqual:@"success"] || [mode isEqual:@"hourly03"];
+        if (queuedBehindBP) {
+            plugin.heartRateNotificationTime = [NSDate dateWithTimeIntervalSince1970:triggerTime];
+            NSMutableData *bundle = [changed mutableCopy];
+            [bundle appendData:changed];
+            notifyHistory(plugin, device, bundle);
+            check(device.writes.count == 1, @"bundled heart-rate triggers wait for the active BP history read");
+            plugin.heartRateNotificationTime = [NSDate dateWithTimeIntervalSince1970:midnight + 86400];
+        }
+        notifyHistory(plugin, device, bpPacket(0x14, UINT32_MAX, 0));
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        check(device.writes.count == (queuedBehindBP ? 2 : 1),
+            @"only eligible triggers queue HR, and bundled triggers coalesce");
+        if ([mode isEqual:@"disabled"]) continue;
+
+        plugin.heartRateNotificationTime = [NSDate dateWithTimeIntervalSince1970:triggerTime];
+        if (!queuedBehindBP) {
+            notifyHistory(plugin, device, [changed subdataWithRange:NSMakeRange(0, 6)]);
+            check(device.writes.count == 1, @"partial 73 01 does not start a read");
+            notifyHistory(plugin, device, [changed subdataWithRange:NSMakeRange(6, 10)]);
+        }
+        check(device.writes.count == 2 && [device.writes.lastObject isEqualToData:bpPacket(0x15, midnight + 43200, 0)],
+            @"0x15 requests the notification's Manila day and hourly mode checks the phone clock");
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        notifyHistory(plugin, device, heartRatePacket(0, midnight, 0));
+        notifyHistory(plugin, device, heartRatePacket(2, midnight, 74));
+        check(plugin.heartRateRequests.count == 0, @"missing sequence 1 keeps the upload pending");
+        notifyHistory(plugin, device, heartRatePacket(1, midnight, 0));
+        NSURLRequest *request = plugin.heartRateRequests.firstObject;
+        NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil];
+        check([request.HTTPMethod isEqual:@"POST"] && [[request valueForHTTPHeaderField:@"App-Client-Key"] isEqual:@"mock-key"] &&
+            [payload isEqual:@{@"serial":@"bpwcbbf612f15f3", @"device":@"bp-device", @"heartRate":@74,
+                @"timezone":phoneZone.name, @"date":@"2026-12-02T19:05:00.000Z"}],
+            [NSString stringWithFormat:@"expected one Doctor Watch object with the adjusted newest slot, received %@", payload]);
+        if ([mode isEqual:@"handoff"]) [plugin bgEnterForeground];
+        BOOL conflict = [mode isEqual:@"conflict"];
+        BOOL duplicate = [mode isEqual:@"duplicate"];
+        NSData *body = [(duplicate ? @"{\"message\":\"DUPLICATE_FOUND\"}" : @"{\"message\":\"CONFLICT\"}")
+            dataUsingEncoding:NSUTF8StringEncoding];
+        NSInteger status = duplicate || conflict ? 409 : 201;
+        NSError *error = status == 409 ? [NSError errorWithDomain:@"MockHTTP" code:409 userInfo:nil] : nil;
+        void (^reply)(NSData *, NSError *, NSInteger) = plugin.heartRateReply;
+        plugin.heartRateReply = nil;
+        reply(body, error, status);
+        BOOL success = !conflict && ![mode isEqual:@"handoff"];
+        NSUInteger expectedNotifications = success && !muted ? 1 : 0;
+        check((cursor.state != nil) == success && plugin.uploadNotifications.count == expectedNotifications,
+            @"a muted heart-rate upload advances its cursor without posting the confirmation");
+        if (!success) continue;
+        notifyHistory(plugin, device, changed);
+        [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
+        notifyHistory(plugin, device, heartRatePacket(0, midnight, 0));
+        notifyHistory(plugin, device, heartRatePacket(1, midnight, 0));
+        notifyHistory(plugin, device, heartRatePacket(2, midnight, 74));
+        check(plugin.heartRateRequests.count == 1 && plugin.uploadNotifications.count == expectedNotifications,
+            @"an unchanged slot after a confirmed upload does not POST again");
+    }
 }
 
 static void testPOHistoryPackets(void) {
@@ -379,6 +1211,7 @@ static void testBackgroundPOHistory(void) {
         NSMutableDictionary *state = historyState().mutableCopy;
         NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
         options[@"poReadingType"] = @"po-reading";
+        options[@"uploadNotifications"] = @{@"bloodOxygen":@{@"title":@"Watch upload", @"body":@"Blood oxygen uploaded"}};
         state[@"urionBPHistory"] = options;
         MemoryStore *bpCursor = [MemoryStore new];
         bpCursor.state = @{@"accountId":@"synthetic-patient", @"timestamps":@{serial:@(UINT32_MAX)}};
@@ -422,6 +1255,7 @@ static void testBackgroundPOHistory(void) {
             [probe[@"device"] isEqual:options[@"device"]] && [probe[@"source"] isEqual:options[@"source"]] &&
             [probe[@"manual"] isEqual:@"false"] && [probe[@"value"] isEqual:@[@96, @0]], @"PO uploads the oldest eligible sample first");
         check(plugin.historyPosts.count == statuses.count, @"PO only sends the batch after a successful probe");
+        check(plugin.uploadNotifications.count == 0, @"routine PO history never shows a local notification");
         if (statuses.count == 2) {
             NSArray *batch = plugin.historyPosts.lastObject[@"body"][@"readings"];
             check(batch.count == 3 && [batch.lastObject[@"value"] isEqual:@[@99, @0]], @"PO sends all remaining samples in one batch");
@@ -463,6 +1297,8 @@ static void testBackgroundPOHistory(void) {
                 notifyHistory(plugin, device, changedDay);
                 check(plugin.historyPosts.count == (attempt == 0 ? 3 : 4),
                     @"retry a changed value at the latest timestamp after HTTP failure, then skip it after success");
+                check(plugin.uploadNotifications.count == (attempt == 0 ? 0 : 1),
+                    @"only the successful changed PO slot shows a confirmation");
                 NSArray *updated = plugin.historyPosts.lastObject[@"body"][@"readings"];
                 check(updated.count == 1 && [updated.firstObject[@"value"] isEqual:@[@98, @0]],
                     @"the same-slot update posts only the changed sample");
@@ -481,8 +1317,71 @@ static void testBackgroundPOHistory(void) {
     }
 }
 
+static void testHostRestorationSwitch(void) {
+    Method infoMethod = class_getInstanceMethod(NSBundle.class, @selector(objectForInfoDictionaryKey:));
+    IMP originalInfo = method_getImplementation(infoMethod);
+    IMP disabledInfo = imp_implementationWithBlock(^id(NSBundle *bundle, NSString *key) {
+        if ([key isEqual:@"BLEBackgroundStateRestorationEnabled"]) return @NO;
+        return ((id (*)(id, SEL, id))originalInfo)(bundle, @selector(objectForInfoDictionaryKey:), key);
+    });
+    Method initializer = class_getInstanceMethod(CBCentralManager.class, @selector(initWithDelegate:queue:options:));
+    __block NSDictionary *nativeOptions;
+    IMP captureOptions = imp_implementationWithBlock(^id(id manager, id delegate, dispatch_queue_t queue, NSDictionary *options) {
+        nativeOptions = options;
+        return central();
+    });
+    IMP originalInitializer = method_setImplementation(initializer, captureOptions);
+    BLEBackgroundPlugin *defaultHost = [BLEBackgroundPlugin new];
+    [defaultHost bgCreateManager];
+    check(nativeOptions[CBCentralManagerOptionRestoreIdentifierKey] != nil, @"default host opts into native manager restoration");
+
+    method_setImplementation(infoMethod, disabledInfo);
+    BLEBackgroundPlugin *disabledHost = [BLEBackgroundPlugin new];
+    [disabledHost bgCreateManager];
+    check(nativeOptions != nil && nativeOptions[CBCentralManagerOptionRestoreIdentifierKey] == nil, @"native manager honors host restoration opt-out");
+    method_setImplementation(initializer, originalInitializer);
+    imp_removeBlock(captureOptions);
+
+    CDVInvokedUrlCommand *initialize = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{@"restoreKey":@"inherited", @"request":@YES}]
+        callbackId:@"mock" className:@"BluetoothLePlugin" methodName:@"initialize"];
+    [disabledHost initialize:initialize];
+    [disabledHost initializePeripheral:initialize];
+    check(MockForegroundInitializeOptions[@"restoreKey"] == nil && [MockForegroundInitializeOptions[@"request"] boolValue],
+        @"foreground central strips restoration and keeps other options");
+    check(MockPeripheralInitializeOptions[@"restoreKey"] == nil && [MockPeripheralInitializeOptions[@"request"] boolValue],
+        @"foreground peripheral strips restoration and keeps other options");
+
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    TestPlugin *coldLaunch = [TestPlugin new];
+    [coldLaunch prepare:savedState() store:[MemoryStore new] central:nil];
+    launchPlugin = coldLaunch;
+    [TestPlugin restoreAtLaunch:@{UIApplicationLaunchOptionsBluetoothCentralsKey:@[@"cordova.bluetoothle-background.central.v1"]}];
+    check(!coldLaunch.hasManager && ![coldLaunch.bgStatus[@"restorationSupported"] boolValue] &&
+        ![coldLaunch.bgStatus[@"recoveryArmed"] boolValue], @"opt-out ignores legacy launch hints and saved recovery");
+    launchPlugin = nil;
+
+    TestPlugin *running = [TestPlugin new];
+    FakeCentral *manager = central();
+    FakePeripheral *watch = peripheral(YES);
+    manager.cached = @[watch];
+    [running prepare:savedState() store:[MemoryStore new] central:manager];
+    [running bgEnterBackground];
+    watch.state = CBPeripheralStateConnected;
+    [running centralManager:(id)manager didConnectPeripheral:(id)watch];
+    receive(running, watch);
+    check([running.bgStatus[@"monitoring"] boolValue] && watch.writes.count == 1 && running.posts.count == 1,
+        @"opt-out host still monitors, acknowledges and delivers in the same process");
+
+    method_setImplementation(infoMethod, originalInfo);
+    imp_removeBlock(disabledInfo);
+    [defaultHost initialize:initialize];
+    check([MockForegroundInitializeOptions[@"restoreKey"] isEqual:@"cordova.bluetoothle-background.central.v1"],
+        @"default host still opts the foreground central into restoration");
+}
+
 int main(void) {
     @autoreleasepool {
+        testHostRestorationSwitch();
         CDVInvokedUrlCommand *startupInitialize = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{}] callbackId:@"startup" className:@"BluetoothLePlugin" methodName:@"initialize"];
         CDVInvokedUrlCommand *startupSuspend = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{@"disarm":@NO}] callbackId:@"startupStop" className:@"BluetoothLePlugin" methodName:@"backgroundStop"];
         for (NSNumber *appState in @[@(UIApplicationStateBackground), @(UIApplicationStateInactive)]) {
@@ -748,8 +1647,15 @@ int main(void) {
         testHistoryPackets();
         testHistoryTimeZones();
         testBackgroundHistory();
+        testAdvertisedHistorySerial();
+        testAdvertisedSerialRecoveryEdges();
         testPOHistoryPackets();
         testBackgroundPOHistory();
-        printf("Native restoration/ownership and BP/PO history passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
+        testBackgroundHeartRate();
+        testBackgroundSteps();
+        testConnectionReadySteps();
+        testWatchDiagnostics();
+        testBackgroundSOSAlerts();
+        printf("Native restoration/ownership and BP/PO/steps history passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
     }
 }

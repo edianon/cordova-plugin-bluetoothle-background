@@ -23,7 +23,13 @@ exports.getStatus = function () { return call('backgroundGetStatus'); };
 exports.clearEvents = function () { return call('backgroundClearEvents'); };
 exports.preflight = function () { return call('backgroundPreflight'); };
 // Empty session revokes native iOS/Android recovery, including when no monitor UI exists.
-exports.setSession = function (session) { return call('backgroundSetSession', session); };
+exports.setSession = function (session, notifications) {
+    return call('backgroundSetSession', session && notifications !== undefined ?
+        Object.assign({}, session, { localNotifications: notifications }) : session);
+};
 exports.setUrionBPHistory = function (options) { return call('backgroundSetUrionBPHistory', options); };
+exports.armUrionStepsTest = function (session, delaySeconds) {
+    return call('backgroundArmUrionStepsTest', delaySeconds === undefined ? session : Object.assign({}, session, { delaySeconds: delaySeconds }));
+};
 exports.prepareAccessorySetup = function () { return call('backgroundPrepareAccessorySetup'); };
 exports.finishAccessorySetup = function () { return call('backgroundFinishAccessorySetup'); };

@@ -40,9 +40,56 @@ export interface Configuration {
 
 export interface Session { accountId: string; expiresAt: number; }
 
+export interface SessionNotifications {
+    /** Testing only. Show raw watch-initiated Urion frames before validation. */
+    diagnosticUrionFrames?: boolean;
+    /** Show step troubleshooting and explicitly armed step-test alerts. */
+    stepDiagnostics?: boolean;
+    /** Suppress these configured upload confirmations for the current session. */
+    mutedUploads?: Array<keyof UrionUploadNotifications>;
+    /** Show after a successful incident POST made by native background monitoring. */
+    incidentDelivery?: UrionUploadNotification;
+    /** Show when a native background incident POST receives HTTP 503. */
+    incidentDeliveryUnavailable?: UrionUploadNotification;
+}
+
+export interface UrionStepHistoryReplacement {
+    readingType: string;
+    /** HTTPS Activity Steps history endpoint. The plugin adds the date and metric query. */
+    historyUrl: string;
+    /** Authenticated headers for history lookup, separate from the upload/delete headers. */
+    historyHeaders: Record<string, string>;
+}
+
+export interface UrionUploadNotification {
+    title: string;
+    body: string;
+}
+
+export interface UrionUploadNotifications {
+    bloodPressure?: UrionUploadNotification;
+    bloodOxygen?: UrionUploadNotification;
+    steps?: UrionUploadNotification;
+    /** iOS only. */
+    heartRate?: UrionUploadNotification;
+}
+
+export interface UrionHeartRateUpload {
+    url: string;
+    headers: Record<string, string>;
+    /** When true, accept a trigger only during minute 00 in the phone's time zone. */
+    atStartOfHourOnly?: boolean;
+    /** Last eligible minute on the phone clock (0–59 inclusive). Takes precedence over atStartOfHourOnly. */
+    hourlyWindowLastMinute?: number;
+}
+
 export interface UrionBPHistoryUpload {
-    /** The armed iOS peripheral UUID or Android Bluetooth address. Native code reads System ID for the serial. */
+    /** The armed iOS peripheral UUID or Android Bluetooth address. */
     deviceId: string;
+    /** iOS opt-in to derive the Urion serial from advertisement manufacturer data. Omit to use System ID. */
+    iosSerialSource?: 'manufacturerData';
+    /** Android opt-in to derive the Urion serial from the Bluetooth device address. Omit to use System ID. */
+    androidSerialSource?: 'deviceAddress';
     session: Session;
     url: string;
     headers: Record<string, string>;
@@ -50,6 +97,14 @@ export interface UrionBPHistoryUpload {
     readingType: string;
     /** Optional reading type for automatic Urion blood oxygen history. */
     poReadingType?: string;
+    /** Omit to leave native 0x73 0x04 handling disabled. */
+    steps?: UrionStepHistoryReplacement;
+    /** Optional iOS heart-rate upload triggered by 0x73 0x01. */
+    heartRate?: UrionHeartRateUpload;
+    /** Opt-in messages after a successful background upload triggered by the watch. */
+    uploadNotifications?: UrionUploadNotifications;
+    /** Testing only. Post the hex of watch-initiated frames as they arrive in the background. */
+    diagnosticWatchNotifications?: boolean;
     source: string;
 }
 
@@ -104,9 +159,13 @@ export function suspend(): Promise<Status>;
 export function getStatus(): Promise<Status>;
 export function clearEvents(): Promise<Status>;
 /** Clear on logout/account invalidation on iOS and Android. Does not arm monitoring. */
-export function setSession(session?: Session): Promise<Status>;
-/** Prepare authenticated BP and optional PO history delivery for the armed Urion watch on iOS/Android. */
+export function setSession(session?: Session, notifications?: SessionNotifications): Promise<Status>;
+/** Prepare authenticated BP and optional PO/steps delivery for the armed Urion watch on iOS/Android. */
 export function setUrionBPHistory(options: UrionBPHistoryUpload): Promise<Status>;
+/** iOS only. Test replacement once with the current session and configured steps.
+ * delaySeconds counts from background entry. Zero or omitted runs at connection readiness.
+ * iOS suspension can postpone the timer. A pending test can survive a background BLE relaunch. */
+export function armUrionStepsTest(session: Session, delaySeconds?: number): Promise<Status>;
 /** iOS only. Disconnect and release the shared manager before accessory setup.
  * Host must hold its BLE lease and call finishAccessorySetup() after success or cancellation. */
 export function prepareAccessorySetup(): Promise<Status>;

@@ -3,6 +3,7 @@ package com.hme.bluetoothle.background;
 import android.app.*;
 import android.bluetooth.*;
 import android.content.*;
+import android.content.res.Resources;
 import android.os.*;
 import org.json.*;
 import java.io.*;
@@ -19,7 +20,9 @@ public final class ServiceRuntimeTests {
     private static final UUID SERVICE = BLEBackgroundProtocol.uuid("AB00"), NOTIFY = BLEBackgroundProtocol.uuid("AB01"), WRITE = BLEBackgroundProtocol.uuid("AB02");
     private static final AtomicInteger posts = new AtomicInteger();
     private static final List<JSONObject> bodies = new CopyOnWriteArrayList<>();
+    private static final List<String> requests = new CopyOnWriteArrayList<>();
     private static final BlockingQueue<Integer> codes = new LinkedBlockingQueue<>();
+    private static volatile String stepPostResponse;
     private static JSONObject obj(Object... pairs) { return BLEBackgroundProtocol.object(pairs); }
     private static void check(boolean value,String message) { checks++; if(!value) throw new AssertionError(message); }
     private static JSONObject session() { return obj("accountId","runtime-account","expiresAt", System.currentTimeMillis()/1000.0+3600); }
@@ -122,12 +125,234 @@ public final class ServiceRuntimeTests {
         before=posts.get();receive(gatt,characteristics[0],new byte[]{0x51,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});check(posts.get()==before,"Revoked service rejects notifications even when GATT close fails");
         memory.failDelete=false;gatt.failClose=false;service.revoke();Handler.advance(5000);check(!service.ownsBluetooth(),"Explicit teardown retry releases GATT");service.onDestroy();
     }
+    private static void addressSerialHistory(boolean hostPolicy) throws Exception {
+        BLEBackgroundRecovery recovery = setup(new RecoveryHistoryTests.Memory(), true);
+        Resources.hostUsesAddressSerial = hostPolicy;
+        if (!hostPolicy) {
+            JSONObject options = recovery.history(System.currentTimeMillis() / 1000.0);
+            options.put("androidSerialSource", "deviceAddress");
+            recovery.setHistory(options, System.currentTimeMillis() / 1000.0);
+        }
+        BLEBackgroundService service = service();
+        BluetoothGatt gatt = recover(service);
+        BluetoothGattCharacteristic[] characteristics = subscribe(gatt, false);
+        check(gatt.reads == 0 && gatt.writes.size() == 1 && gatt.writes.get(0)[0] == 0x14,
+            "address mode starts BP history on a watch with no System ID characteristic");
+        gatt.callbacks.onCharacteristicWrite(gatt, characteristics[1], 0);
+        Handler.idle();
+        int before = posts.get();
+        byte[] bp = BLEBackgroundHistory.command(0x14, 1794873000);
+        bp[5] = 80; bp[6] = 120; bp[7] = 70;
+        receive(gatt, characteristics[0], bp);
+        receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x14, 0xffffffffL));
+        awaitPosts(before + 1);
+        JSONObject upload = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
+        check("bpw010203040506".equals(upload.optString("serial")), "BP uses the connected watch's Android Bluetooth address");
+        check(recovery.cursor("bpw010203040506", BLEBackgroundHistory.BP).optLong("timestamp") == 1794873000,
+            "the Android address-derived serial also keys the upload cursor");
+        service.onDestroy();
+        Resources.hostUsesAddressSerial = false;
+    }
     private static void authenticationFailure() throws Exception {
         RecoveryHistoryTests.Memory memory=new RecoveryHistoryTests.Memory();setup(memory,false);
         BLEBackgroundService service=service();BluetoothGatt gatt=recover(service);BluetoothGattCharacteristic[] characteristics=subscribe(gatt,false);
         codes.add(401);int before=posts.get();receive(gatt,characteristics[0],new byte[]{0x51,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});awaitPosts(before+1);
         check(!BLEBackgroundStore.current.active(System.currentTimeMillis()/1000.0),"HTTP authentication rejection revokes native recovery");service.onDestroy();
     }
+    private static void uploadNotifications() throws Exception {
+        BLEBackgroundRecovery recovery = setup(new RecoveryHistoryTests.Memory(), false);
+        JSONObject message = obj("title", "Watch data uploaded", "body", "Blood pressure uploaded");
+        recovery.setHistory(obj("session", recovery.session(), "deviceId", ADDRESS, "url", "https://example.invalid/readings",
+            "headers", obj("x-auth-token", "synthetic"), "device", "device", "source", "source", "readingType", "bp",
+            "uploadNotifications", obj("bloodPressure", message)), 0);
+        BLEBackgroundService service = service();
+        BluetoothGatt gatt = recover(service);
+        BluetoothGattCharacteristic[] characteristics = subscribe(gatt, true);
+        gatt.callbacks.onCharacteristicRead(gatt, characteristics[2], new byte[]{1,2,3,0,0,6,7,8}, 0);
+        Handler.idle();
+        NotificationManager manager = service.getSystemService(NotificationManager.class);
+        int postCount = posts.get();
+        for (int attempt = 0; attempt < 6; attempt++) {
+            if (attempt > 0) receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x73, 2));
+            check(gatt.writes.size() == attempt + 1, "BP notification queues a native read");
+            gatt.callbacks.onCharacteristicWrite(gatt, characteristics[1], 0);
+            Handler.idle();
+            byte[] reading = BLEBackgroundHistory.command(0x14, 1794873000 + attempt);
+            reading[5] = 80; reading[6] = 120; reading[7] = 70;
+            receive(gatt, characteristics[0], reading);
+            if (attempt == 2) codes.add(503);
+            service.notificationsDenied = attempt == 3;
+            if (attempt >= 4) {
+                JSONObject update = BLEBackgroundProtocol.copy(recovery.session());
+                JSONArray muted = new JSONArray();
+                if (attempt == 4) muted.put("bloodPressure");
+                update.put("localNotifications", obj("mutedUploads", muted));
+                recovery.setSession(update, 0);
+            }
+            receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x14, 0xffffffffL));
+            awaitPosts(++postCount);
+            long notifications = manager.delivered.stream().filter(notification -> "bluetoothle_background_uploads".equals(notification.channel)).count();
+            long expected = 1;
+            if (attempt == 0) expected = 0;
+            if (attempt == 5) expected = 2;
+            check(notifications == expected, "Only successful, permitted and unmuted watch-triggered uploads post a confirmation");
+        }
+        Notification confirmation = manager.delivered.get(manager.delivered.size() - 1);
+        check(confirmation.title.equals(message.getString("title")) && confirmation.text.equals(message.getString("body")),
+            "Native Android notification uses the opt-in text");
+        service.onDestroy();
+    }
+    private static void watchDiagnostics() throws Exception {
+        BLEBackgroundRecovery recovery = setup(new RecoveryHistoryTests.Memory(), false);
+        JSONObject options = obj("session", recovery.session(), "deviceId", ADDRESS, "url", "https://example.invalid/readings",
+            "headers", obj("x-auth-token", "synthetic"), "device", "device", "source", "source", "readingType", "bp");
+        recovery.setHistory(options, 0);
+        BLEBackgroundService service = service();
+        BluetoothGatt gatt = recover(service);
+        BluetoothGattCharacteristic notify = subscribe(gatt, false)[0];
+        NotificationManager manager = service.getSystemService(NotificationManager.class);
+        List<Notification> alerts = manager.delivered;
+        int initialCount = alerts.size();
+
+        receive(gatt, notify, BLEBackgroundHistory.command(0x37, 0));
+        check(alerts.size() == initialCount, "Diagnostics are silent by default");
+        options.put("diagnosticWatchNotifications", true);
+        recovery.setHistory(options, 0);
+        int postCount = posts.get();
+        byte[] changed = BLEBackgroundHistory.command(0x73, 4);
+        changed[15] = 0;
+        gatt.callbacks.onCharacteristicChanged(gatt, notify, Arrays.copyOf(changed, 8));
+        Handler.idle();
+        check(alerts.size() == initialCount, "A partial characteristic value does not alert");
+        byte[] bundle = new byte[8 + 16 + 16];
+        System.arraycopy(changed, 8, bundle, 0, 8);
+        System.arraycopy(BLEBackgroundHistory.command(0x07, 0), 0, bundle, 8, 16);
+        System.arraycopy(BLEBackgroundHistory.command(0x37, 0), 0, bundle, 24, 16);
+        gatt.callbacks.onCharacteristicChanged(gatt, notify, bundle);
+        Handler.idle();
+        receive(gatt, notify, BLEBackgroundHistory.command(0x14, 0));
+        check(posts.get() == postCount && alerts.size() == initialCount + 2,
+            "Watch frames alert independently of an upload, and reading replies are silent");
+        Notification diagnostic = alerts.get(initialCount);
+        check(diagnostic.channel.equals("bluetoothle_background_watch_diagnostics") &&
+            diagnostic.title.equals("Watch notification received (test)") &&
+            diagnostic.text.equals("73 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00"),
+            "The Android diagnostic shows the entire raw frame on its own channel, including an invalid checksum");
+        check(!manager.tags.get(initialCount).equals(manager.tags.get(initialCount + 1)), "Bundled diagnostics have distinct notification tags");
+        service.notificationsDenied = true;
+        receive(gatt, notify, BLEBackgroundHistory.command(0x37, 0));
+        check(alerts.size() == initialCount + 2, "Denied notification permission suppresses diagnostics");
+        service.onDestroy();
+    }
+
+    private static void backgroundSOSAlerts() throws Exception {
+        for (int status : new int[]{201, 503, 500}) {
+            RecoveryHistoryTests.Memory memory = new RecoveryHistoryTests.Memory();
+            BLEBackgroundRecovery recovery = new BLEBackgroundRecovery(memory);
+            JSONObject scope = session();
+            JSONObject message = obj("title", "Watch SOS sent", "body", "The server received the SOS report from your watch.");
+            JSONObject unavailable = obj("title", "Watch SOS", "body", "SOS alert sent but service is not yet available");
+            JSONObject sessionOptions = BLEBackgroundProtocol.copy(scope);
+            sessionOptions.put("localNotifications", obj("diagnosticUrionFrames", true, "incidentDelivery", message,
+                "incidentDeliveryUnavailable", unavailable));
+            recovery.setSession(sessionOptions, 0);
+            recovery.configure(config(scope), 0);
+            recovery.arm(0);
+            BLEBackgroundStore.current = new BLEBackgroundRecovery(memory);
+
+            BLEBackgroundService service = service();
+            BluetoothGatt gatt = recover(service);
+            BluetoothGattCharacteristic[] characteristics = subscribe(gatt, false);
+            List<Notification> alerts = service.getSystemService(NotificationManager.class).delivered;
+            int initialCount = alerts.size();
+            int postCount = posts.get();
+            codes.add(status);
+            receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x51, 0));
+            awaitPosts(postCount + 1);
+            check(gatt.writes.size() == 1 && (gatt.writes.get(0)[0] & 255) == 0x51, "SOS still acknowledges without configured history");
+            check(alerts.size() == initialCount + (status == 500 ? 1 : 2), "Only 2xx and 503 produce a delivery alert");
+            check(alerts.get(initialCount).text.startsWith("51 00 "), "The raw receipt alert is available without configured history");
+            if (status == 201) check(alerts.get(initialCount + 1).title.equals("Watch SOS sent"), "The SOS success alert uses the configured message");
+            if (status == 503) {
+                Notification alert = alerts.get(initialCount + 1);
+                check(alert.title.equals(unavailable.getString("title")) && alert.text.equals(unavailable.getString("body")),
+                    "HTTP 503 shows the configured service unavailable message");
+            }
+            service.onDestroy();
+        }
+    }
+
+    private static void backgroundStepReplacement() throws Exception {
+        for (String scenario : Arrays.asList("firstReading", "lookupFailure", "deleteSuccess", "alreadyDeleted", "serverError",
+                "second400", "noDeleteResponse", "duplicate409", "duplicate200", "mixedErrors", "postFailure")) {
+            int lookupStatus = "lookupFailure".equals(scenario) ? 503 : 200;
+            boolean hasMatches = !scenario.equals("firstReading") && lookupStatus == 200;
+            int secondDeleteStatus = 204, postStatus = 200;
+            stepPostResponse = "";
+            if (scenario.equals("alreadyDeleted")) secondDeleteStatus = 404;
+            if (scenario.equals("serverError")) secondDeleteStatus = 503;
+            if (scenario.equals("second400") || scenario.equals("duplicate409")) secondDeleteStatus = 400;
+            if (scenario.equals("noDeleteResponse")) secondDeleteStatus = -1;
+            if (scenario.equals("duplicate409")) postStatus = 409;
+            if (scenario.equals("postFailure")) postStatus = 500;
+            JSONArray errors = new JSONArray().put(obj("error", "duplicate_reading"));
+            if (scenario.equals("mixedErrors")) errors.put(obj("error", "possible_malformed_reading"));
+            if (scenario.equals("duplicate200") || scenario.equals("mixedErrors")) stepPostResponse = obj("errorFound", errors).toString();
+            if (scenario.equals("duplicate409")) stepPostResponse = obj("rawResponse", obj("errorFound", errors)).toString();
+            boolean expectPost = lookupStatus == 200 && secondDeleteStatus > 0;
+            boolean expectAccepted = expectPost && !scenario.equals("mixedErrors") && !scenario.equals("postFailure");
+            BLEBackgroundRecovery recovery = setup(new RecoveryHistoryTests.Memory(), false);
+            JSONObject scope = BLEBackgroundProtocol.copy(recovery.session());
+            scope.put("localNotifications", obj("diagnosticUrionFrames", true));
+            recovery.setSession(scope, 0);
+            JSONObject headers = obj("x-auth-token", "synthetic");
+            String historyPath = hasMatches ? "/step-history-existing" : "/step-history";
+            recovery.setHistory(obj("session", recovery.session(), "deviceId", ADDRESS, "url", "https://example.invalid/readings",
+                "headers", headers, "device", "device", "source", "source", "readingType", "bp",
+                "steps", obj("readingType", "activity", "historyUrl", "https://example.invalid" + historyPath, "historyHeaders", headers),
+                "uploadNotifications", obj("steps", obj("title", "Watch data uploaded", "body", "Steps uploaded."))), 0);
+            BLEBackgroundService service = service();
+            BluetoothGatt gatt = recover(service);
+            BluetoothGattCharacteristic[] characteristics = subscribe(gatt, true);
+            gatt.callbacks.onCharacteristicRead(gatt, characteristics[2], new byte[]{1, 2, 3, 0, 0, 6, 7, 8}, 0);
+            Handler.idle();
+            gatt.callbacks.onCharacteristicWrite(gatt, characteristics[1], 0);
+            Handler.idle();
+            receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x14, 0xffffffffL));
+            List<Notification> alerts = service.getSystemService(NotificationManager.class).delivered;
+            int initialCount = alerts.size();
+            int requestsBefore = posts.get(), bodiesBefore = bodies.size();
+            receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x73, 4));
+            check(gatt.writes.size() == 2 && gatt.writes.get(1)[0] == 0x07, "A valid step trigger requests today's activity");
+            gatt.callbacks.onCharacteristicWrite(gatt, characteristics[1], 0);
+            Handler.idle();
+            codes.add(lookupStatus);
+            if (hasMatches) { codes.add(204); codes.add(secondDeleteStatus); }
+            if (expectPost) codes.add(postStatus);
+            receive(gatt, characteristics[0], new byte[]{7, 1, 0, 0x26, 0x12, 0x03, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0});
+            receive(gatt, characteristics[0], new byte[]{7, 0, 0, 0x26, 0x12, 0x03, 0, 0x10, 0, 0, 23, 0, 0, 0, 48, 0});
+            List<String> expected = new ArrayList<>();
+            expected.add("GET " + historyPath);
+            if (hasMatches) { expected.add("DELETE /readings/matching"); expected.add("DELETE /readings/second"); }
+            if (expectPost) expected.add("POST /readings");
+            awaitPosts(requestsBefore + expected.size());
+            check(requests.subList(requestsBefore, requests.size()).equals(expected),
+                "Only exact daily matches receive DELETEs, and a missing response stops the POST: " + scenario);
+            check(alerts.size() == initialCount + 2, "Step receipt and workflow outcome appear independently");
+            Notification outcome = alerts.get(initialCount + 1);
+            check(bodies.size() == bodiesBefore + (expectPost ? 1 : 0), "One POST per attempted upload");
+            if (expectAccepted) {
+                check(outcome.title.equals("Watch data uploaded"), "Accepted step upload: " + scenario);
+            } else {
+                String reason = "Could not upload the step total. HTTP " + postStatus + ".";
+                if (lookupStatus == 503) reason = "Could not look up the existing step total. HTTP 503.";
+                if (secondDeleteStatus == -1) reason = "No HTTP response to the step deletion.";
+                check(outcome.title.equals("Watch steps upload (test)") && outcome.text.equals(reason), "Correct failure stage: " + scenario);
+            }
+            service.onDestroy();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         URL.setURLStreamHandlerFactory(protocol -> {
             if(!"https".equals(protocol))return null;
@@ -136,13 +361,45 @@ public final class ServiceRuntimeTests {
                 return new HttpURLConnection(url){final ByteArrayOutputStream output=new ByteArrayOutputStream();
                     @Override public void connect(){} @Override public void disconnect(){} @Override public boolean usingProxy(){return false;}
                     @Override public OutputStream getOutputStream(){return output;}
-                    @Override public int getResponseCode(){try{bodies.add(new JSONObject(output.toString(StandardCharsets.UTF_8)));}catch(JSONException error){throw new AssertionError(error);} posts.incrementAndGet();Integer code=codes.poll();return code==null?201:code;}
-                    @Override public InputStream getInputStream(){return new ByteArrayInputStream("{\"errorFound\":true,\"duplicate_reading\":true}".getBytes(StandardCharsets.UTF_8));}
+                    @Override public int getResponseCode() throws IOException {
+                        try {
+                            if (output.size() > 0) bodies.add(new JSONObject(output.toString(StandardCharsets.UTF_8)));
+                        } catch (JSONException error) { throw new AssertionError(error); }
+                        requests.add(getRequestMethod() + " " + url.getPath());
+                        posts.incrementAndGet();
+                        Integer code = codes.poll();
+                        if (code != null && code == -1) throw new SocketTimeoutException();
+                        return code == null ? 201 : code;
+                    }
+                    @Override public InputStream getInputStream() {
+                        String body = "{\"errorFound\":true,\"duplicate_reading\":true}";
+                        if (stepPostResponse != null && "POST".equals(getRequestMethod())) body = stepPostResponse;
+                        if ("GET".equals(getRequestMethod())) {
+                            JSONArray rows = new JSONArray();
+                            if ("/step-history-existing".equals(url.getPath())) {
+                                String date = "";
+                                for (String field : url.getQuery().split("&")) {
+                                    if (field.startsWith("start_date=")) {
+                                        date = URLDecoder.decode(field.substring("start_date=".length()), StandardCharsets.UTF_8);
+                                    }
+                                }
+                                rows.put(obj("deviceSerial", "bpw080706030201", "readingId", "matching", "date", date));
+                                rows.put(obj("deviceSerial", "bpw080706030201", "readingId", "second", "date", date));
+                                rows.put(obj("deviceSerial", "other-watch", "readingId", "other-device", "date", date));
+                                rows.put(obj("deviceSerial", "bpw080706030201", "readingId", "other-day", "date", "2000-01-01T00:00:00Z"));
+                            }
+                            body = obj("data", rows).toString();
+                        }
+                        return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+                    }
                     @Override public InputStream getErrorStream(){return getInputStream();}
                 };
             }};
         });
-        recoveryAndBoot();nativeSOSHistoryAndRevocation();authenticationFailure();
+        recoveryAndBoot();nativeSOSHistoryAndRevocation();addressSerialHistory(false);addressSerialHistory(true);
+        authenticationFailure();uploadNotifications();watchDiagnostics();
+        backgroundSOSAlerts();
+        backgroundStepReplacement();
         System.out.println(checks+" production Android service/boot checks passed with mocked Android/BLE/storage/HTTP boundaries.");
     }
 }

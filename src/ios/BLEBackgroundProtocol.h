@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 /** Saves claims BEFORE ACK/delivery and successful ACK completion afterward. Claim failure suppresses both effects. */
 @property(nonatomic, copy) BOOL (^persistIncidents)(NSDictionary *incidents);
 @property(nonatomic, copy, nullable) void (^receiveValidatedPacket)(NSData *packet);
+@property(nonatomic, copy, nullable) void (^receivePacket)(NSData *packet);
 - (void)enqueueCommand:(NSData *)packet timeoutMs:(NSUInteger)timeoutMs
     shouldWrite:(BOOL (^)(void))shouldWrite completion:(void (^)(NSError * _Nullable error))completion;
 - (NSDictionary *)incidentSnapshot;

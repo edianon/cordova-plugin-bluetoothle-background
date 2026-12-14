@@ -22,16 +22,20 @@ module.exports = {
     public static class WakeLock { boolean held; public void setReferenceCounted(boolean value){} public void acquire(long timeout){held=true;} public boolean isHeld(){return held;} public void release(){held=false;} } }`,
 'android/content/pm/PackageManager.java': `package android.content.pm; import android.content.Intent; public class PackageManager { public static final int PERMISSION_GRANTED=0; public Intent getLaunchIntentForPackage(String name){return new Intent();} }`,
 'android/content/pm/ServiceInfo.java': `package android.content.pm; public class ServiceInfo { public static final int FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE=16; }`,
-'android/content/res/Resources.java': `package android.content.res; public class Resources { public int getIdentifier(String name,String type,String packageName){return 1;} }`,
+'android/content/res/Resources.java': `package android.content.res; public class Resources {
+    public static boolean hostUsesAddressSerial;
+    public int getIdentifier(String name,String type,String packageName){return "bool".equals(type) && !hostUsesAddressSerial ? 0 : 1;}
+    public boolean getBoolean(int resourceId){return hostUsesAddressSerial;}
+}`,
 'android/content/Intent.java': `package android.content; public class Intent { public static final String ACTION_BOOT_COMPLETED="android.intent.action.BOOT_COMPLETED";
     private String action; public Intent(){} public Intent(Context context,Class<?> type){} public Intent setAction(String value){action=value;return this;} public String getAction(){return action;} }`,
 'android/content/IntentFilter.java': `package android.content; public class IntentFilter { public IntentFilter(String action){} }`,
 'android/content/BroadcastReceiver.java': `package android.content; public abstract class BroadcastReceiver { public abstract void onReceive(Context context,Intent intent); }`,
 'android/content/Context.java': `package android.content; import java.util.*; import android.content.pm.PackageManager; import android.content.res.Resources;
-    public class Context { public static final int RECEIVER_EXPORTED=2; public final Map<Class<?>,Object> systems=new HashMap<>(); public int starts; public Intent lastStart; public boolean denyStart, denied;
+    public class Context { public static final int RECEIVER_EXPORTED=2; public final Map<Class<?>,Object> systems=new HashMap<>(); public int starts; public Intent lastStart; public boolean denyStart, denied, notificationsDenied;
     public <T> T getSystemService(Class<T> type){return type.cast(systems.get(type));} public String getPackageName(){return "example.mock";}
     public Resources getResources(){return new Resources();} public PackageManager getPackageManager(){return new PackageManager();}
-    public int checkSelfPermission(String permission){return denied?-1:0;}
+    public int checkSelfPermission(String permission){return denied||(notificationsDenied&&"android.permission.POST_NOTIFICATIONS".equals(permission))?-1:0;}
     public void startForegroundService(Intent intent){if(denyStart)throw new IllegalStateException("start denied"); starts++;lastStart=intent;}
     public Intent registerReceiver(BroadcastReceiver receiver,IntentFilter filter){return null;} public Intent registerReceiver(BroadcastReceiver receiver,IntentFilter filter,int flags){return null;}
     public void unregisterReceiver(BroadcastReceiver receiver){} }
@@ -41,12 +45,13 @@ module.exports = {
     public void onCreate(){} public void onDestroy(){} public IBinder onBind(Intent intent){return null;} public int onStartCommand(Intent intent,int flags,int id){return 0;}
     public void stopSelf(){stopped=true;} public void startForeground(int id,Notification notification){foreground++;} public void startForeground(int id,Notification notification,int type){foreground++;} public void stopForeground(int flags){} }
 `,
-'android/app/Notification.java': `package android.app; import android.content.Context; public class Notification { public static final String CATEGORY_SERVICE="service";
-    public static class Builder { public Builder(Context context,String channel){} public Builder setSmallIcon(int value){return this;} public Builder setContentTitle(String value){return this;}
-    public Builder setContentText(String value){return this;} public Builder setOngoing(boolean value){return this;} public Builder setCategory(String value){return this;} public Builder setShowWhen(boolean value){return this;}
-    public Builder setOnlyAlertOnce(boolean value){return this;} public Builder setContentIntent(PendingIntent value){return this;} public Notification build(){return new Notification();} } }
+'android/app/Notification.java': `package android.app; import android.content.Context; public class Notification { public static final String CATEGORY_SERVICE="service"; public String channel,title,text;
+    public static class BigTextStyle { public BigTextStyle bigText(String value){return this;} }
+    public static class Builder { private final Notification notification=new Notification(); public Builder(Context context,String channel){notification.channel=channel;} public Builder setSmallIcon(int value){return this;} public Builder setContentTitle(String value){notification.title=value;return this;}
+    public Builder setContentText(String value){notification.text=value;return this;} public Builder setOngoing(boolean value){return this;} public Builder setCategory(String value){return this;} public Builder setShowWhen(boolean value){return this;}
+    public Builder setOnlyAlertOnce(boolean value){return this;} public Builder setAutoCancel(boolean value){return this;} public Builder setStyle(BigTextStyle value){return this;} public Builder setContentIntent(PendingIntent value){return this;} public Notification build(){return notification;} } }
 `,
-'android/app/NotificationManager.java': `package android.app; public class NotificationManager { public static final int IMPORTANCE_LOW=2; public void createNotificationChannel(NotificationChannel channel){} public void notify(int id,Notification notification){} }`,
+'android/app/NotificationManager.java': `package android.app; import java.util.*; public class NotificationManager { public static final int IMPORTANCE_LOW=2,IMPORTANCE_DEFAULT=3; public final List<Notification> delivered=new ArrayList<>(); public final List<String> tags=new ArrayList<>(); public boolean areNotificationsEnabled(){return true;} public void createNotificationChannel(NotificationChannel channel){} public void notify(int id,Notification notification){notify(null,id,notification);} public void notify(String tag,int id,Notification notification){tags.add(tag);delivered.add(notification);} }`,
 'android/app/NotificationChannel.java': `package android.app; public class NotificationChannel { public NotificationChannel(String id,String name,int importance){} }`,
 'android/app/PendingIntent.java': `package android.app; import android.content.*; public class PendingIntent { public static final int FLAG_UPDATE_CURRENT=1,FLAG_IMMUTABLE=2; public static PendingIntent getActivity(Context context,int request,Intent intent,int flags){return new PendingIntent();} }`,
 'android/security/NetworkSecurityPolicy.java': `package android.security; public class NetworkSecurityPolicy { public static NetworkSecurityPolicy getInstance(){return new NetworkSecurityPolicy();} public boolean isCleartextTrafficPermitted(String host){return false;} }`,

@@ -25,11 +25,18 @@ static const NSUInteger maximumPages = 10;
 }
 
 + (BOOL)validUploadOptions:(NSDictionary *)options {
-    if (![options isKindOfClass:NSDictionary.class] || ![options[@"url"] isKindOfClass:NSString.class]) return NO;
-    NSURL *url = [NSURL URLWithString:options[@"url"]];
+    if (![options isKindOfClass:NSDictionary.class] || !BLEWatchHistoryValidEndpoint(options[@"url"], options[@"headers"])) return NO;
+    for (NSString *key in @[@"device", @"readingType", @"source"]) {
+        if (![options[key] isKindOfClass:NSString.class] || ![options[key] length]) return NO;
+    }
+    return YES;
+}
+
+BOOL BLEWatchHistoryValidEndpoint(id urlString, id headers) {
+    if (![urlString isKindOfClass:NSString.class]) return NO;
+    NSURL *url = [NSURL URLWithString:urlString];
     if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password || url.fragment) return NO;
-    NSDictionary *headers = options[@"headers"];
-    if (![headers isKindOfClass:NSDictionary.class] || !headers.count) return NO;
+    if (![headers isKindOfClass:NSDictionary.class] || ![headers count]) return NO;
     BOOL hasToken = NO;
     for (id name in headers) {
         id value = headers[name];
@@ -37,9 +44,6 @@ static const NSUInteger maximumPages = 10;
             [name rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound ||
             [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return NO;
         if ([name caseInsensitiveCompare:@"x-auth-token"] == NSOrderedSame && [value length]) hasToken = YES;
-    }
-    for (NSString *key in @[@"device", @"readingType", @"source"]) {
-        if (![options[key] isKindOfClass:NSString.class] || ![options[key] length]) return NO;
     }
     return hasToken;
 }
@@ -106,8 +110,8 @@ NSCalendar *BLEWatchHistoryCalendar(void) {
     return calendar;
 }
 
-NSArray<NSDictionary *> *BLEWatchHistoryPayloads(NSArray<NSDictionary *> *records, NSArray<NSString *> *valueKeys,
-    NSString *serial, NSDictionary *metadata, NSTimeZone *phoneTimeZone) {
+NSArray<NSDictionary *> *BLEWatchHistoryReadings(NSArray<NSDictionary *> *records, NSTimeZone *phoneTimeZone,
+    NSDictionary *(^payload)(NSArray *values, NSString *date)) {
     NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
     formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
     formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
@@ -118,18 +122,23 @@ NSArray<NSDictionary *> *BLEWatchHistoryPayloads(NSArray<NSDictionary *> *record
         NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
     NSMutableArray *readings = [NSMutableArray arrayWithCapacity:records.count];
     for (NSDictionary *record in records) {
-        NSArray *values = record[@"value"];
         // Match the foreground parser. Decode the watch's Manila clock time
         // and interpret those same calendar fields in the phone's time zone.
         NSDate *watchDate = [NSDate dateWithTimeIntervalSince1970:[record[@"timestamp"] doubleValue]];
         NSDateComponents *clockTime = [watchCalendar components:clockUnits fromDate:watchDate];
         NSDate *readingDate = [phoneCalendar dateFromComponents:clockTime];
         if (!readingDate) return @[];
-        NSString *date = [formatter stringFromDate:readingDate];
-        NSDictionary *payload = @{@"serial":serial, @"device":metadata[@"device"], @"readingType":metadata[@"readingType"],
-            @"source":metadata[@"source"], @"manual":@"false", @"date":date, @"timezone":phoneTimeZone.name,
-            @"readingValue":[NSDictionary dictionaryWithObjects:values forKeys:valueKeys], @"value":values};
-        [readings addObject:@{@"timestamp":record[@"timestamp"], @"payload":payload}];
+        [readings addObject:@{@"timestamp":record[@"timestamp"],
+            @"payload":payload(record[@"value"], [formatter stringFromDate:readingDate])}];
     }
     return readings;
+}
+
+NSArray<NSDictionary *> *BLEWatchHistoryPayloads(NSArray<NSDictionary *> *records, NSArray<NSString *> *valueKeys,
+    NSString *serial, NSDictionary *metadata, NSTimeZone *phoneTimeZone) {
+    return BLEWatchHistoryReadings(records, phoneTimeZone, ^NSDictionary *(NSArray *values, NSString *date) {
+        return @{@"serial":serial, @"device":metadata[@"device"], @"readingType":metadata[@"readingType"],
+            @"source":metadata[@"source"], @"manual":@"false", @"date":date, @"timezone":phoneTimeZone.name,
+            @"readingValue":[NSDictionary dictionaryWithObjects:values forKeys:valueKeys], @"value":values};
+    });
 }

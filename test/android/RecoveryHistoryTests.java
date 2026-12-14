@@ -137,14 +137,58 @@ public final class RecoveryHistoryTests {
         final List<byte[]> writes = new ArrayList<>(); final List<Runnable> timers = new ArrayList<>();
         final List<JSONArray> uploads = new ArrayList<>(); final List<BLEBackgroundProtocol.Done> replies = new ArrayList<>();
         final Map<Integer,JSONObject> cursors = new HashMap<>(); boolean cursorFailure;
+        final List<JSONObject> replacements = new ArrayList<>();
         @Override public JSONObject options() { return options == null ? null : BLEBackgroundProtocol.copy(options); }
         @Override public JSONObject cursor(String serial,int kind) { return cursors.getOrDefault(kind,obj()); }
         @Override public boolean saveCursor(String serial,int kind,JSONObject reading) { if (cursorFailure) return false; cursors.put(kind,reading); return true; }
         @Override public void write(byte[] command,Runnable started,BLEBackgroundProtocol.Done done) { writes.add(command); started.run(); done.complete(null); }
         @Override public void later(Runnable work,int milliseconds) { if (milliseconds == 0) work.run(); else timers.add(work); }
         @Override public void upload(JSONObject options,JSONArray readings,BLEBackgroundProtocol.Done done) { uploads.add(readings); replies.add(done); }
+        @Override public void replaceSteps(JSONObject options, JSONObject payload, BLEBackgroundProtocol.Done done) { replacements.add(payload); replies.add(done); }
         @Override public Instant now() { return Instant.ofEpochSecond((long)NOW); }
         @Override public ZoneId phoneZone() { return ZoneId.of("UTC"); }
+    }
+    private static byte[] stepsFrame(int index) {
+        byte[] frame = new byte[]{7, (byte)index, 0, 0x26, 0x12, 0x02, 0, 0x10, (byte)0xb8, 0, (byte)168, 0, 0, 0x0c, 0x30, 0};
+        if (index == 1) frame[14] = 1;
+        return BLEBackgroundHistory.checksum(frame);
+    }
+    private static void steps() throws Exception {
+        byte[] changed = BLEBackgroundHistory.checksum(new byte[]{0x73, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        HistoryHost host = new HistoryHost();
+        host.options.remove("poReadingType");
+        BLEBackgroundHistory history = new BLEBackgroundHistory(host, "bpwtest");
+        history.start(); history.receive(changed); history.receive(bp(0xffffffffL, 0, 0, 0));
+        check(host.writes.size() == 1 && host.replacements.isEmpty(), "Existing config ignores step notifications");
+        host.options.put("steps", obj("readingType", "steps", "historyUrl", "https://example.invalid/history",
+            "historyHeaders", obj("x-auth-token", "test", "App-Client-Key", "test")));
+        BLEBackgroundHistory.validateOptions(host.options);
+        history = new BLEBackgroundHistory(host, "bpwtest");
+        history.start(); history.receive(changed); history.receive(changed);
+        check(host.writes.size() == 2, "Queued step notifications do not interrupt BP");
+        history.receive(bp(0xffffffffL, 0, 0, 0));
+        check(host.writes.size() == 3 && host.writes.get(2)[0] == 7 && host.writes.get(2)[1] == 0, "Read today's summary once after BP");
+        history.receive(stepsFrame(1));
+        check(host.replacements.isEmpty(), "One frame cannot start replacement");
+        history.receive(stepsFrame(0));
+        JSONObject payload = host.replacements.get(0);
+        check(payload.getJSONArray("value").toString().equals("[4280,65704,3120]") &&
+            payload.getString("date").equals("2026-12-02T00:00:00.000Z") && payload.getString("readingType").equals("steps"),
+            "Step payload uses paired calories, meters and local midnight in UTC");
+        JSONArray rows = new JSONArray()
+            .put(obj("date", "2026-12-02T08:00:00+08:00", "deviceSerial", "bpwtest", "readingId", "matching"))
+            .put(obj("date", payload.getString("date"), "deviceSerial", "other", "readingId", "other-watch"))
+            .put(obj("date", "2026-12-02T01:00:00Z", "deviceSerial", "bpwtest", "readingId", "other-time"));
+        check(BLEBackgroundSteps.replacementIds(obj("data", rows), payload).equals(Arrays.asList("matching")), "Exact day and serial identify the replacement");
+        check(BLEBackgroundSteps.deletion(host.options, "matching").getString("url").equals("https://example.invalid/readings/matching") &&
+            BLEBackgroundSteps.lookup(host.options, payload).getString("url").contains("metric=Activity%20Steps"),
+            "Use independently configured history and upload/delete routes");
+        host.replies.get(0).complete("HTTP 503");
+        check(host.cursors.isEmpty() && host.uploads.isEmpty(), "Step replacement failure leaves BP/PO cursors alone");
+        history.receive(changed); host.timers.get(host.timers.size() - 1).run();
+        int writes = host.writes.size();
+        history.receive(stepsFrame(0)); history.receive(stepsFrame(1)); history.receive(changed);
+        check(host.writes.size() == writes && host.replacements.size() == 1, "Late steps data cannot start or complete another command on the same connection");
     }
     private static void upload() throws Exception {
         HistoryHost host = new HistoryHost(); BLEBackgroundHistory history = new BLEBackgroundHistory(host,"bpwtest"); history.start();
@@ -205,5 +249,5 @@ public final class RecoveryHistoryTests {
         check(host.writes.equals(Arrays.asList(0x14,0x51)),"SOS ACK precedes queued history while current ATT write completes");
         host.replies.get(1).complete(null); check(host.writes.equals(Arrays.asList(0x14,0x51,0x2d)),"History resumes on same serialized queue after ACK");
     }
-    public static void main(String[] args) throws Exception { recovery(); parsing(); upload(); incidentsAndPriority(); System.out.println(checks + " Android recovery/history checks passed; mocked persistence/BLE/HTTP only."); }
+    public static void main(String[] args) throws Exception { recovery(); parsing(); upload(); steps(); incidentsAndPriority(); System.out.println(checks + " Android recovery/history checks passed; mocked persistence/BLE/HTTP only."); }
 }

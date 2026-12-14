@@ -7,9 +7,9 @@ import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/** Urion BP/PO parsers and one per-connection history attempt, independent of Android/WebView. */
+/** Urion readers and one per-connection history attempt, independent of Android/WebView. */
 public final class BLEBackgroundHistory {
-    public static final int BP = 1, PO = 2;
+    public static final int BP = 1, PO = 2, STEPS = 4;
     public static final ZoneId MANILA = ZoneId.of("Asia/Manila");
     public enum Result { RECEIVING, NEXT_PAGE, COMPLETE, FAILED }
     public interface Host {
@@ -19,6 +19,11 @@ public final class BLEBackgroundHistory {
         void write(byte[] command, Runnable started, BLEBackgroundProtocol.Done done);
         void later(Runnable work, int milliseconds);
         void upload(JSONObject options, JSONArray readings, BLEBackgroundProtocol.Done done);
+        default void replaceSteps(JSONObject options, JSONObject payload, BLEBackgroundProtocol.Done done) {
+            done.complete("Step replacement is unavailable.");
+        }
+        default void notifyUpload(int kind, JSONObject message) { }
+        default void stepsDiagnostic(String stage, String reason, int status) { }
         Instant now();
         ZoneId phoneZone();
     }
@@ -36,6 +41,7 @@ public final class BLEBackgroundHistory {
                 JSONArray values = record.optJSONArray("value");
                 JSONObject readingValue;
                 if (this instanceof BloodPressure) readingValue = object("systolic", values.optInt(0), "diastolic", values.optInt(1), "pulseRate", values.optInt(2));
+                else if (this instanceof BLEBackgroundSteps) readingValue = object("steps", values.optInt(0), "calories", values.optInt(1), "distance", values.optInt(2));
                 else readingValue = object("spo2", values.optInt(0), "pulseRate", 0);
                 JSONObject payload = object("serial", serial, "device", options.optString("device"), "source", options.optString("source"),
                     "readingType", options.optString("readingType"), "manual", "false", "date", adjustedDate(timestamp, phoneZone),
@@ -63,15 +69,20 @@ public final class BLEBackgroundHistory {
         for (int index : new int[]{7, 6, 5, 2, 1, 0}) { nonzero |= systemID[index]; serial.append(String.format(Locale.ROOT, "%02x", systemID[index] & 255)); }
         return nonzero == 0 ? null : serial.toString();
     }
+    static String serialFromAddress(String address) {
+        if (address == null || !address.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}") ||
+            "00:00:00:00:00:00".equals(address) || "FF:FF:FF:FF:FF:FF".equalsIgnoreCase(address)) return null;
+        return "bpw" + address.replace(":", "").toLowerCase(Locale.ROOT);
+    }
     public static String adjustedDate(long timestamp, ZoneId phoneZone) {
         LocalDateTime clock = LocalDateTime.ofInstant(Instant.ofEpochSecond(timestamp), MANILA);
         return DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).withZone(ZoneOffset.UTC).format(clock.atZone(phoneZone).toInstant());
     }
-    public static void validateOptions(JSONObject options) throws Exception {
-        URI uri = new URI(options.getString("url"));
+    static void validateEndpoint(String url, JSONObject headers) throws Exception {
+        URI uri = new URI(url);
         if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null || uri.getFragment() != null)
             throw new IllegalArgumentException("History uploads require HTTPS without embedded credentials or a fragment.");
-        JSONObject headers = options.getJSONObject("headers"); boolean token = false;
+        boolean token = false;
         Iterator<String> names = headers.keys();
         while (names.hasNext()) {
             String name = names.next(); Object value = headers.get(name);
@@ -80,10 +91,30 @@ public final class BLEBackgroundHistory {
             if ("x-auth-token".equalsIgnoreCase(name) && !((String)value).isEmpty()) token = true;
         }
         if (!token) throw new IllegalArgumentException("History authentication is required.");
+    }
+    public static void validateOptions(JSONObject options) throws Exception {
+        validateEndpoint(options.getString("url"), options.getJSONObject("headers"));
+        if (options.has("androidSerialSource") && !"deviceAddress".equals(options.opt("androidSerialSource")))
+            throw new IllegalArgumentException("Invalid Android history serial source.");
         for (String name : Arrays.asList("device", "readingType", "source"))
             if (!(options.opt(name) instanceof String) || options.optString(name).isEmpty()) throw new IllegalArgumentException("Missing history metadata.");
         if (options.has("poReadingType") && (!(options.opt("poReadingType") instanceof String) || options.optString("poReadingType").isEmpty() ||
             options.optString("poReadingType").equals(options.optString("readingType")))) throw new IllegalArgumentException("Invalid PO reading type.");
+        if (options.has("steps")) BLEBackgroundSteps.validate(options);
+        if (options.has("diagnosticWatchNotifications") && !(options.opt("diagnosticWatchNotifications") instanceof Boolean))
+            throw new IllegalArgumentException("diagnosticWatchNotifications must be a boolean.");
+        if (options.has("uploadNotifications")) {
+            JSONObject messages = options.getJSONObject("uploadNotifications");
+            for (String key : Arrays.asList("bloodPressure", "bloodOxygen", "steps")) {
+                if (!messages.has(key)) continue;
+                JSONObject message = messages.getJSONObject(key);
+                for (String field : Arrays.asList("title", "body")) {
+                    Object value = message.opt(field);
+                    if (!(value instanceof String) || ((String)value).isEmpty())
+                        throw new IllegalArgumentException("Upload notifications require a title and body.");
+                }
+            }
+        }
         if (options.toString().length() > 65536) throw new IllegalArgumentException("History configuration is too large.");
     }
     public static final class BloodPressure extends Reader {
@@ -162,18 +193,49 @@ public final class BLEBackgroundHistory {
 
     private final Host host;
     private final String serial;
-    private int pending, blocked, kind, revision, page;
+    private int pending, pendingWatchNotifications, blocked, kind, revision, page;
     private Reader reader;
-    private boolean writing, accepting;
+    private boolean writing, accepting, requestedByWatch;
     public BLEBackgroundHistory(Host host, String serial) { this.host = host; this.serial = serial; }
-    public void start() { pending |= BP; JSONObject options = host.options(); if (options != null && options.has("poReadingType")) pending |= PO; run(); }
-    public void cancel() { revision++; pending = 0; reader = null; kind = 0; accepting = false; }
+    public void start() { start(0); }
+    void start(int earlyNotifications) {
+        JSONObject options = host.options();
+        pending |= supportedKinds(options) & (BP | PO);
+        queueWatchNotifications(earlyNotifications, options);
+        run();
+    }
+    public void cancel() { revision++; pending = 0; pendingWatchNotifications = 0; reader = null; kind = 0; accepting = false; }
+    static int notificationKind(byte[] bytes) {
+        if (bytes.length != 16 || bytes[0] != 0x73) return 0;
+        if (bytes[1] == 2) return BP;
+        if (bytes[1] == 3) return PO;
+        if (bytes[1] == 4) return STEPS;
+        return 0;
+    }
+    private static int supportedKinds(JSONObject options) {
+        if (options == null) return 0;
+        int kinds = BP;
+        if (options.has("poReadingType")) kinds |= PO;
+        if (options.optJSONObject("steps") != null) kinds |= STEPS;
+        return kinds;
+    }
+    private void queueWatchNotifications(int kinds, JSONObject options) {
+        int available = kinds & supportedKinds(options) & ~blocked;
+        pending |= available;
+        pendingWatchNotifications |= available;
+    }
     public void receive(byte[] bytes) {
         if (bytes.length != 16) return;
-        if (bytes[0] == 0x73 && (bytes[1] == 2 || bytes[1] == 3)) {
-            int changed = bytes[1] == 2 ? BP : PO;
+        int changed = notificationKind(bytes);
+        if (changed != 0) {
             JSONObject options = host.options();
-            if (options != null && (changed == BP || options.has("poReadingType"))) { pending |= changed & ~blocked; run(); }
+            if (changed == STEPS) {
+                if ((blocked & STEPS) != 0) host.stepsDiagnostic("queue", "The previous watch read failed. Steps can be read after a new connection.", 0);
+                else if ((supportedKinds(options) & STEPS) == 0) host.stepsDiagnostic("queue", "Background step upload is not configured.", 0);
+                else host.stepsDiagnostic("queue", null, 0);
+            }
+            queueWatchNotifications(changed, options);
+            run();
         } else if (accepting && reader != null) { reader.receive(bytes); advance(); }
     }
     private JSONObject options() {
@@ -184,24 +246,64 @@ public final class BLEBackgroundHistory {
             options = BLEBackgroundProtocol.copy(options);
             try { options.put("readingType", options.getString("poReadingType")); } catch (Exception error) { return null; }
         }
+        if (kind == STEPS) {
+            if (options.optJSONObject("steps") == null) return null;
+            options = BLEBackgroundProtocol.copy(options);
+            try { options.put("readingType", options.getJSONObject("steps").getString("readingType")); }
+            catch (Exception error) { return null; }
+        }
         return options;
     }
     private void run() {
         if (kind != 0 || (pending & ~blocked) == 0 || host.options() == null) return;
-        kind = (pending & ~blocked & BP) != 0 ? BP : PO; pending &= ~kind;
+        int available = pending & ~blocked;
+        if ((available & BP) != 0) kind = BP;
+        else if ((available & PO) != 0) kind = PO;
+        else kind = STEPS;
+        pending &= ~kind;
+        requestedByWatch = (pendingWatchNotifications & kind) != 0;
+        pendingWatchNotifications &= ~kind;
         try {
-            JSONObject cursor = host.cursor(serial, kind);
-            if (kind == BP) reader = new BloodPressure(cursor.optLong("timestamp"));
-            else reader = new Oxygen(cursor.optLong("timestamp"), cursor.optInt("spo2"), host.now());
+            if (kind == STEPS) reader = new BLEBackgroundSteps();
+            else {
+                JSONObject cursor = host.cursor(serial, kind);
+                if (kind == BP) reader = new BloodPressure(cursor.optLong("timestamp"));
+                else reader = new Oxygen(cursor.optLong("timestamp"), cursor.optInt("spo2"), host.now());
+            }
             requestPage();
         } catch (Exception error) { finish(false); }
     }
     private void finish(boolean success) {
-        if (!success) pending &= ~kind;
+        if (!success) { pending &= ~kind; pendingWatchNotifications &= ~kind; }
         revision++; kind = 0; reader = null; writing = false; accepting = false;
         host.later(this::run, 0);
     }
-    private void failGATT() { blocked |= kind; pending &= ~kind; finish(false); }
+
+    private void finishUpload() {
+        JSONObject options = options();
+        if (options == null) { finish(false); return; }
+        JSONObject messages = options.optJSONObject("uploadNotifications");
+        if (requestedByWatch && messages != null) {
+            JSONObject message = messages.optJSONObject(uploadNotificationKey(kind));
+            if (message != null) host.notifyUpload(kind, message);
+        }
+        finish(true);
+    }
+    static String uploadNotificationKey(int kind) {
+        if (kind == BP) return "bloodPressure";
+        if (kind == PO) return "bloodOxygen";
+        return "steps";
+    }
+    private void failGATT() {
+        if (kind == STEPS) {
+            String reason = reader != null && reader.result == Result.FAILED ?
+                "The watch returned an invalid activity summary." : "The watch activity read did not complete.";
+            host.stepsDiagnostic("read", reason, 0);
+        }
+        blocked |= kind;
+        pending &= ~kind;
+        finish(false);
+    }
     private void requestPage() {
         if (options() == null) { finish(false); return; }
         int attempt = revision, requestedPage = ++page;
@@ -209,6 +311,7 @@ public final class BLEBackgroundHistory {
         host.write(command, () -> {
             if (revision != attempt || reader == null || options() == null) return;
             accepting = true;
+            if (kind == STEPS) host.stepsDiagnostic("read", null, 0);
             host.later(() -> { if (revision == attempt && page == requestedPage && (writing || (reader != null && reader.result == Result.RECEIVING))) failGATT(); }, 8000);
         }, error -> {
             if (revision != attempt) return;
@@ -225,7 +328,20 @@ public final class BLEBackgroundHistory {
         }
         JSONObject options = options(); if (options == null) { finish(false); return; }
         List<JSONObject> readings = reader.readings(serial, options, host.phoneZone());
-        if (readings.isEmpty()) { finish(true); return; }
+        if (readings.isEmpty()) {
+            if (kind == STEPS) host.stepsDiagnostic("read", "The watch returned zero steps.", 0);
+            finish(true);
+            return;
+        }
+        if (kind == STEPS) {
+            int attempt = revision;
+            host.replaceSteps(options, readings.get(0).optJSONObject("payload"), error -> {
+                if (attempt != revision) return;
+                if (error == null) finishUpload();
+                else finish(false);
+            });
+            return;
+        }
         upload(readings, true);
     }
     private void upload(List<JSONObject> readings, boolean first) {
@@ -237,7 +353,7 @@ public final class BLEBackgroundHistory {
             if (attempt != revision) return;
             if (error != null || options() == null || !host.saveCursor(serial, kind, sending.get(sending.size() - 1))) { finish(false); return; }
             if (first && readings.size() > 1) upload(new ArrayList<>(readings.subList(1, readings.size())), false);
-            else finish(true);
+            else finishUpload();
         });
     }
 }

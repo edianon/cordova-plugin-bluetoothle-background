@@ -42,6 +42,7 @@ public final class BLEBackgroundProtocol {
     public interface Persistence { boolean save(JSONObject incidents); }
     public Persistence persistence;
     public Consumer<byte[]> validatedFrame;
+    public Consumer<byte[]> receivedFrame;
     public JSONObject incidentSnapshot() {
         JSONObject result = new JSONObject();
         for (Map.Entry<String, Incident> entry : incidents.entrySet()) {
@@ -203,6 +204,7 @@ public final class BLEBackgroundProtocol {
             System.arraycopy(data, position, next, pending.length, count); position += count; pending = next;
             if (pending.length != length) continue;
             byte[] frame = pending; pending = new byte[0];
+            if (receivedFrame != null) receivedFrame.accept(frame);
             int sum = 0; for (int i = 0; i < length - 1; i++) sum += frame[i] & 255;
             if ("sum8".equals(configuration.optString("checksum")) && (sum & 255) != (frame[length - 1] & 255)) {
                 host.event("packet_rejected", object("reason", "checksum")); continue;
