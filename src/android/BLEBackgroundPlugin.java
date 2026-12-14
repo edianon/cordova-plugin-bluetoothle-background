@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
+import com.hme.bluetoothle.background.BLEBackgroundReadingMonitor.Kind;
 
 /** Extends only public parent APIs. No reflection, copied parent implementation or private GATT access. */
 public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEBackgroundService.Events {
@@ -28,7 +29,8 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
     private final ThreadPoolExecutor logWriter = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardOldestPolicy());
     private JSONObject configuration;
-    private JSONObject pendingGlucose;
+    private JSONObject pendingReading;
+    private Kind pendingKind;
     private boolean watchArmed;
     private BLEBackgroundRecovery recovery;
     private BLEBackgroundService service;
@@ -65,7 +67,7 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
                     configuration = service.configuration();
                     service.attach(this);
                     watchArmed = configuration != null && recovery.active(BLEBackgroundService.now());
-                    ownership.adoptRecovered(watchArmed || service.glucoseArmed(), service.ownsBluetooth());
+                    ownership.adoptRecovered(watchArmed || service.readingArmed(), service.ownsBluetooth());
                     // Gate parent APIs before asynchronous frontend startup; a fresh parent has no clients to retire.
                     ownership.suspend(false, error -> { if (error != null) record("teardown_failed", new JSONObject()); });
                 }
@@ -109,7 +111,7 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
             "restorationSupported", supported(), "recoveryArmed", recovery != null && recovery.active(BLEBackgroundService.now()),
             "restored", service != null && service.restored, "deviceId", configuration == null ? "" : configuration.optString("deviceId"), "events", new JSONArray(events));
     }
-    private void updateArmed() { ownership.armed = watchArmed || (service != null && service.glucoseArmed()); }
+    private void updateArmed() { ownership.armed = watchArmed || (service != null && service.readingArmed()); }
     private void background(String action, JSONObject options, CallbackContext callback) throws Exception {
         switch (action) {
             case "backgroundConfigure":
@@ -146,22 +148,12 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
                 if (!visible || ownership.ownsBluetooth || recovery == null) throw new IllegalStateException("Prepare history while visible with ownership released.");
                 recovery.setHistory(options, BLEBackgroundService.now()); callback.success(status()); break;
             case "backgroundSyncEmpecsGlucoseCredential":
-                String token = options == null ? "" : options.optString("token");
-                JSONObject savedGlucose = BLEBackgroundStore.glucose(cordova.getContext());
-                if ((pendingGlucose != null && !BLEBackgroundGlucoseMonitor.matchesCredential(pendingGlucose, token)) ||
-                    (savedGlucose != null && !BLEBackgroundGlucoseMonitor.matchesCredential(savedGlucose, token))) clearGlucoseConfiguration();
+            case "backgroundSyncJumperThermometerCredential":
+                syncReadingCredential("backgroundSyncEmpecsGlucoseCredential".equals(action) ? Kind.GLUCOSE : Kind.THERMOMETER, options);
                 callback.success(status()); break;
             case "backgroundSetEmpecsGlucose":
-                if (options == null || options.length() == 0) {
-                    clearGlucoseConfiguration();
-                    callback.success(status()); break;
-                }
-                JSONObject glucose = BLEBackgroundGlucoseMonitor.valid(options);
-                if (!visible || !supported() || ownership.ownsBluetooth || startCallback != null || !stopCallbacks.isEmpty() || glucose == null ||
-                    (configuration != null && configuration.optString("deviceId").equalsIgnoreCase(glucose.optString("deviceId"))))
-                    throw new IllegalStateException("Prepare EMPECS with valid credentials and Bluetooth released in the foreground.");
-                pendingGlucose = glucose;
-                prepareService(callback);
+            case "backgroundSetJumperThermometer":
+                prepareReading("backgroundSetEmpecsGlucose".equals(action) ? Kind.GLUCOSE : Kind.THERMOMETER, options, callback);
                 break;
             case "backgroundStart":
                 if (!visible || !supported() || configuration == null || ownership.ownsBluetooth || !stopCallbacks.isEmpty()) throw new IllegalStateException("Start while visible with Bluetooth configured and ownership released.");
@@ -204,11 +196,37 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
         }
     }
 
-    private void clearGlucoseConfiguration() throws Exception {
-        if (pendingGlucose != null) cancelStart("EMPECS configuration was revoked.");
-        try { BLEBackgroundStore.saveGlucose(cordova.getContext(), null); }
-        finally { if (service != null) service.configureGlucose(null); updateArmed(); }
-        if (!ownership.armed && !ownership.ownsBluetooth && (service == null || !service.ownsBluetooth())) releaseService();
+    private void syncReadingCredential(Kind kind, JSONObject options) throws Exception {
+        String token = options == null ? "" : options.optString("token");
+        JSONObject saved = BLEBackgroundStore.reading(cordova.getContext(), kind);
+        if ((pendingKind == kind && !BLEBackgroundReadingMonitor.matchesCredential(pendingReading, token)) ||
+            (saved != null && !BLEBackgroundReadingMonitor.matchesCredential(saved, token))) clearReadingConfiguration(kind);
+    }
+
+    private void prepareReading(Kind kind, JSONObject options, CallbackContext callback) throws Exception {
+        if (options == null || options.length() == 0) {
+            clearReadingConfiguration(kind);
+            callback.success(status());
+            return;
+        }
+        JSONObject reading = BLEBackgroundReadingMonitor.valid(options);
+        if (!visible || !supported() || ownership.ownsBluetooth || startCallback != null || !stopCallbacks.isEmpty() || reading == null ||
+            (configuration != null && configuration.optString("deviceId").equalsIgnoreCase(reading.optString("deviceId"))))
+            throw new IllegalStateException("Prepare the device with valid credentials and Bluetooth released in the foreground.");
+        Kind otherKind = kind == Kind.GLUCOSE ? Kind.THERMOMETER : Kind.GLUCOSE;
+        JSONObject other = BLEBackgroundStore.reading(cordova.getContext(), otherKind);
+        if (other != null && other.optString("deviceId").equalsIgnoreCase(reading.optString("deviceId")))
+            throw new IllegalStateException("This peripheral already has another background reading configuration.");
+        pendingKind = kind;
+        pendingReading = reading;
+        prepareService(callback);
+    }
+
+    private void clearReadingConfiguration(Kind kind) throws Exception {
+        if (pendingKind == kind) cancelStart("The reading configuration was revoked.");
+        try { BLEBackgroundStore.saveReading(cordova.getContext(), kind, null); }
+        finally { if (service != null) service.configureReading(kind, null); updateArmed(); }
+        if (startCallback == null && !ownership.armed && !ownership.ownsBluetooth && (service == null || !service.ownsBluetooth())) releaseService();
     }
     @Override public void onRequestPermissionResult(int code, String[] permissions, int[] results) throws JSONException {
         if (code != PERMISSIONS) { super.onRequestPermissionResult(code, permissions, results); return; }
@@ -247,17 +265,19 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
         });
     }
     private void arm() throws Exception {
-        if (pendingGlucose != null) {
-            if (BLEBackgroundGlucoseMonitor.valid(pendingGlucose) == null) throw new IllegalStateException("EMPECS credentials expired.");
-            BLEBackgroundStore.saveGlucose(cordova.getContext(), pendingGlucose);
-            service.configureGlucose(pendingGlucose);
+        if (pendingKind != null) {
+            Kind kind = pendingKind;
+            if (BLEBackgroundReadingMonitor.valid(pendingReading) == null) throw new IllegalStateException("Reading credentials expired.");
+            BLEBackgroundStore.saveReading(cordova.getContext(), kind, pendingReading);
+            service.configureReading(kind, pendingReading);
             try { updateServiceRestartMode(); }
             catch (RuntimeException error) {
-                try { BLEBackgroundStore.saveGlucose(cordova.getContext(), null); }
-                finally { service.configureGlucose(null); }
+                try { BLEBackgroundStore.saveReading(cordova.getContext(), kind, null); }
+                finally { service.configureReading(kind, null); }
                 throw error;
             }
-            pendingGlucose = null;
+            pendingKind = null;
+            pendingReading = null;
         } else {
             if (configuration.has("restoration")) recovery.arm(BLEBackgroundService.now());
             watchArmed = true;
@@ -288,7 +308,7 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
             if (!visible || startCallback == null || destroyed || service.startupError != null) { cancelStart(service.startupError == null ? "Service preparation was interrupted." : service.startupError); return; }
             try {
                 service.attach(BLEBackgroundPlugin.this);
-                if (pendingGlucose == null) service.configure(configuration, BLEBackgroundPlugin.this);
+                if (pendingKind == null) service.configure(configuration, BLEBackgroundPlugin.this);
                 arm(); record("armed", new JSONObject());
                 CallbackContext callback = startCallback; startCallback = null; callback.success(status());
             } catch (Exception error) { cancelStart("Native configuration failed: " + error.getMessage()); }
@@ -299,11 +319,12 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
     private void cancelStart(String error) {
         if (startCallback == null) return;
         CallbackContext callback = startCallback; startCallback = null;
-        if (pendingGlucose == null) {
+        if (pendingKind == null) {
             watchArmed = false;
             try { if (recovery != null) recovery.revoke(); } catch (Exception ignored) { record("recovery_clear_failed", new JSONObject()); }
         }
-        pendingGlucose = null;
+        pendingKind = null;
+        pendingReading = null;
         updateArmed();
         if (!ownership.armed && !ownership.ownsBluetooth) releaseService();
         callback.error(error);
@@ -364,7 +385,7 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
     }
     private void detachWebView(boolean endingActivity) {
         if (startCallback != null) cancelStart("WebView detached before arming.");
-        if (ownership.armed && ((recovery != null && recovery.active(BLEBackgroundService.now())) || (service != null && service.glucoseArmed()))) {
+        if (ownership.armed && ((recovery != null && recovery.active(BLEBackgroundService.now())) || (service != null && service.readingArmed()))) {
             // A foreground WebView reload does not synthesize a native pause.
             if (endingActivity || !visible) { visible = false; ownership.pause(); }
             if (service != null) service.detach(this);

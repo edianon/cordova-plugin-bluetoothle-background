@@ -22,7 +22,7 @@ function run(command, args) {
 }
 try {
     run('javac', ['-Xlint:all', '-Werror', '-cp', json, '-d', directory,
-        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Steps', 'Recovery', 'Glucose'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java', 'test/android/GlucoseTests.java']);
+        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Steps', 'Recovery', 'Glucose', 'Temperature'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java', 'test/android/GlucoseTests.java']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.BackgroundTests']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.RecoveryHistoryTests']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.GlucoseTests']);
@@ -31,6 +31,6 @@ try {
         fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, source); return file;
     });
     run('javac', ['-Xlint:all', '-Werror', '-cp', directory + path.delimiter + json, '-d', directory,
-        ...mockSources, 'src/android/BLEBackgroundService.java', 'src/android/BLEBackgroundGlucoseMonitor.java', 'src/android/BLEBackgroundRecoveryReceiver.java', 'test/android/ServiceRuntimeTests.java']);
+        ...mockSources, 'src/android/BLEBackgroundService.java', 'src/android/BLEBackgroundReadingMonitor.java', 'src/android/BLEBackgroundRecoveryReceiver.java', 'test/android/ServiceRuntimeTests.java']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.ServiceRuntimeTests']);
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }

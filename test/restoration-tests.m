@@ -21,6 +21,7 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 - (void)bgCreateManager;
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details;
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion;
+- (void)bgUploadLiveReading:(NSDictionary *)reading thermometer:(BOOL)thermometer;
 @end
 @interface MemoryStore : BLEBackgroundStore
 @property(nonatomic) NSDictionary *state;
@@ -72,8 +73,13 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) NSUInteger prematureCommands;
 @property(nonatomic) NSUInteger connects;
 @property(nonatomic) NSArray *cached;
+@property(nonatomic) NSArray<CBUUID *> *scanServices;
 @end
 @implementation FakeCentral
+- (void)scanForPeripheralsWithServices:(NSArray<CBUUID *> *)services options:(NSDictionary *)options {
+    self.scanning = YES;
+    self.scanServices = services;
+}
 - (void)stopScan { if (self.state != CBManagerStatePoweredOn) { self.prematureCommands++; return; } self.scanning = NO; }
 - (void)cancelPeripheralConnection:(FakePeripheral *)peripheral {
     if (self.state != CBManagerStatePoweredOn) { self.prematureCommands++; return; }
@@ -111,6 +117,7 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic, copy) void (^stepLookupReply)(NSData *, NSError *, NSInteger);
 @property(nonatomic) NSMutableArray<NSDictionary *> *uploadNotifications;
 @property(nonatomic) NSMutableArray<NSDictionary *> *watchDiagnostics;
+@property(nonatomic) NSMutableArray<NSDictionary *> *temperatureReadings;
 @property(nonatomic) FakeCentral *recreatedManager;
 @property(nonatomic) NSUInteger managerCreations;
 @property(nonatomic, copy) void (^settledState)(void);
@@ -153,6 +160,11 @@ static TestPlugin *launchPlugin;
     centralManager = (id)self.recreatedManager;
 }
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details { [self.testEvents addObject:@{@"event":event, @"details":details}]; }
+- (void)bgUploadLiveReading:(NSDictionary *)reading thermometer:(BOOL)thermometer {
+    if (thermometer && self.temperatureReadings) {
+        if (reading) [self.temperatureReadings addObject:reading];
+    } else [super bgUploadLiveReading:reading thermometer:thermometer];
+}
 - (void)bgAfterManagerStateSettles:(void (^)(void))completion { self.settledState = completion; }
 - (NSDate *)bgHeartRateNotificationTime { return self.heartRateNotificationTime ?: NSDate.date; }
 - (NSTimeZone *)bgHeartRatePhoneTimeZone { return self.heartRatePhoneTimeZone ?: NSTimeZone.localTimeZone; }
@@ -1318,6 +1330,15 @@ static void testBackgroundPOHistory(void) {
     }
 }
 
+static NSDictionary *mockNativeCentralOptions;
+static id mockCentralInitializer(__attribute__((ns_consumed)) id manager, SEL selector, id delegate,
+    dispatch_queue_t queue, NSDictionary *options) __attribute__((ns_returns_retained));
+static id mockCentralInitializer(__attribute__((ns_consumed)) id manager, SEL selector, id delegate,
+    dispatch_queue_t queue, NSDictionary *options) {
+    mockNativeCentralOptions = options;
+    return central();
+}
+
 static void testHostRestorationSwitch(void) {
     Method infoMethod = class_getInstanceMethod(NSBundle.class, @selector(objectForInfoDictionaryKey:));
     IMP originalInfo = method_getImplementation(infoMethod);
@@ -1326,22 +1347,17 @@ static void testHostRestorationSwitch(void) {
         return ((id (*)(id, SEL, id))originalInfo)(bundle, @selector(objectForInfoDictionaryKey:), key);
     });
     Method initializer = class_getInstanceMethod(CBCentralManager.class, @selector(initWithDelegate:queue:options:));
-    __block NSDictionary *nativeOptions;
-    IMP captureOptions = imp_implementationWithBlock(^id(id manager, id delegate, dispatch_queue_t queue, NSDictionary *options) {
-        nativeOptions = options;
-        return central();
-    });
-    IMP originalInitializer = method_setImplementation(initializer, captureOptions);
+    IMP originalInitializer = method_setImplementation(initializer, (IMP)mockCentralInitializer);
     BLEBackgroundPlugin *defaultHost = [BLEBackgroundPlugin new];
     [defaultHost bgCreateManager];
-    check(nativeOptions[CBCentralManagerOptionRestoreIdentifierKey] != nil, @"default host opts into native manager restoration");
+    check(mockNativeCentralOptions[CBCentralManagerOptionRestoreIdentifierKey] != nil, @"default host opts into native manager restoration");
 
     method_setImplementation(infoMethod, disabledInfo);
     BLEBackgroundPlugin *disabledHost = [BLEBackgroundPlugin new];
     [disabledHost bgCreateManager];
-    check(nativeOptions != nil && nativeOptions[CBCentralManagerOptionRestoreIdentifierKey] == nil, @"native manager honors host restoration opt-out");
+    check(mockNativeCentralOptions != nil && mockNativeCentralOptions[CBCentralManagerOptionRestoreIdentifierKey] == nil, @"native manager honors host restoration opt-out");
     method_setImplementation(initializer, originalInitializer);
-    imp_removeBlock(captureOptions);
+    mockNativeCentralOptions = nil;
 
     CDVInvokedUrlCommand *initialize = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{@"restoreKey":@"inherited", @"request":@YES}]
         callbackId:@"mock" className:@"BluetoothLePlugin" methodName:@"initialize"];
@@ -1434,6 +1450,125 @@ static void testBackgroundGlucoseClockAndCredentials(void) {
         callbackId:@"new" className:@"BluetoothLePlugin" methodName:@"backgroundSyncEmpecsGlucoseCredential"];
     [plugin backgroundSyncEmpecsGlucoseCredential:newToken];
     check(glucoseStore.state == nil && [plugin valueForKey:@"bgGlucoseOptions"] == nil, @"A replaced credential revokes glucose recovery");
+}
+
+static void testThermometerFirstReading(void) {
+    TestPlugin *plugin = TestPlugin.new;
+    FakeCentral *manager = FakeCentral.new;
+    manager.state = CBManagerStatePoweredOn;
+    FakePeripheral *thermometer = FakePeripheral.new;
+    thermometer.identifier = NSUUID.UUID;
+    thermometer.state = CBPeripheralStateDisconnected;
+    FakeService *service = FakeService.new;
+    service.UUID = [CBUUID UUIDWithString:@"FFF0"];
+    FakeCharacteristic *notify = FakeCharacteristic.new;
+    notify.UUID = [CBUUID UUIDWithString:@"FFF3"];
+    notify.properties = CBCharacteristicPropertyNotify;
+    service.characteristics = @[notify];
+    thermometer.services = @[service];
+    [plugin prepare:@{} store:MemoryStore.new central:manager];
+    plugin.temperatureReadings = NSMutableArray.array;
+    MemoryStore *temperatureStore = MemoryStore.new;
+    [plugin setValue:temperatureStore forKey:@"bgThermometerStore"];
+    NSDictionary *options = @{@"deviceId":thermometer.identifier.UUIDString, @"patientId":@"patient", @"url":@"https://example.invalid/readings",
+        @"session":@{@"accountId":@"patient", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 3600)},
+        @"headers":@{@"X-Auth-Token":@"first-token"}, @"source":@"mobile", @"device":@"jumper", @"readingType":@"temperature"};
+    UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+    [plugin backgroundSetJumperThermometer:stepsCommand(options)];
+    check([temperatureStore.state[@"configuration"] isEqual:options] && !temperatureStore.state[@"serial"],
+        @"Picker UUID and credentials arm thermometer recovery before the serial is known");
+
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    [plugin bgEnterBackground];
+    check(manager.scanning && [manager.scanServices containsObject:[CBUUID UUIDWithString:@"FFF0"]] &&
+        [manager.scanServices containsObject:[CBUUID UUIDWithString:@"cdeacb80-5235-4c07-8846-93a37ee6b86d"]] && manager.connects == 0,
+        @"The first background handoff scans for advertised Jumper services");
+    const uint8_t manufacturer[] = {0x34, 0x12, 0x11, 0x22, 0x33, 0x44, 0xab, 0xcd};
+    NSDictionary *advertisement = @{CBAdvertisementDataManufacturerDataKey:[NSData dataWithBytes:manufacturer length:sizeof(manufacturer)]};
+    FakePeripheral *other = FakePeripheral.new;
+    other.identifier = NSUUID.UUID;
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)other advertisementData:advertisement RSSI:@-50];
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)thermometer advertisementData:@{} RSSI:@-50];
+    check(!temperatureStore.state[@"serial"] && manager.scanning && manager.connects == 0,
+        @"Other thermometers and advertisements without manufacturer data do not connect");
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)thermometer advertisementData:advertisement RSSI:@-50];
+    check([temperatureStore.state[@"serial"] isEqual:@"jtm11223344abcd"] && !manager.scanning && manager.connects == 1,
+        @"The selected advertisement saves the derived identity and starts the connection");
+
+    thermometer.state = CBPeripheralStateConnected;
+    [plugin centralManager:(id)manager didConnectPeripheral:(id)thermometer];
+    check(thermometer.subscriptions == 1 && !thermometer.lastRead, @"The discovered thermometer subscribes to the live characteristic");
+    notify.notifying = YES;
+    [plugin peripheral:(id)thermometer didUpdateNotificationStateForCharacteristic:(id)notify error:nil];
+    const uint8_t packet[] = {0xaa, 0x33, 0x0e, 0x24, 0x0f};
+    notify.value = [NSData dataWithBytes:packet length:sizeof(packet)];
+    [plugin peripheral:(id)thermometer didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.temperatureReadings.count == 1 && [plugin.temperatureReadings[0][@"serial"] isEqual:@"jtm11223344abcd"],
+        @"The first background temperature uses the advertised serial");
+
+    [plugin bgEnterForeground];
+    [plugin centralManager:(id)manager didDisconnectPeripheral:(id)thermometer error:nil];
+    UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+    NSMutableDictionary *preferences = options.mutableCopy;
+    preferences[@"notifyUpload"] = @NO;
+    [plugin backgroundSetJumperThermometer:stepsCommand(preferences)];
+    check([temperatureStore.state[@"serial"] isEqual:@"jtm11223344abcd"], @"Changing a notification preference retains the verified identity");
+    manager.cached = @[thermometer];
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    [plugin bgEnterBackground];
+    check(!manager.scanning && manager.connects == 2, @"The verified thermometer can reconnect directly");
+}
+
+static void testThermometerRestoration(void) {
+    TestPlugin *plugin = TestPlugin.new;
+    FakeCentral *manager = central();
+    manager.state = CBManagerStateUnknown;
+    FakePeripheral *watch = peripheral(YES);
+    FakePeripheral *thermometer = FakePeripheral.new;
+    thermometer.identifier = NSUUID.UUID;
+    thermometer.state = CBPeripheralStateConnected;
+    FakeService *service = FakeService.new;
+    service.UUID = [CBUUID UUIDWithString:@"cdeacb80-5235-4c07-8846-93a37ee6b86d"];
+    FakeCharacteristic *notify = FakeCharacteristic.new;
+    notify.UUID = [CBUUID UUIDWithString:@"cdeacb81-5235-4c07-8846-93a37ee6b86d"];
+    notify.properties = CBCharacteristicPropertyNotify;
+    notify.notifying = YES;
+    service.characteristics = @[notify];
+    thermometer.services = @[service];
+    [plugin prepare:savedState() store:MemoryStore.new central:manager];
+    plugin.temperatureReadings = NSMutableArray.array;
+    MemoryStore *temperatureStore = MemoryStore.new;
+    NSDictionary *options = @{@"session":@{@"expiresAt":@(NSDate.date.timeIntervalSince1970 + 3600)},
+        @"headers":@{@"X-Auth-Token":@"same-token"},
+        @"source":@"mobile", @"device":@"jumper", @"readingType":@"temperature"};
+    temperatureStore.state = @{@"configuration":options, @"serial":@"jtm112233445566"};
+    [plugin setValue:temperatureStore forKey:@"bgThermometerStore"];
+    [plugin setValue:options forKey:@"bgThermometerOptions"];
+    [plugin setValue:thermometer.identifier forKey:@"bgThermometerID"];
+    [plugin setValue:temperatureStore.state[@"serial"] forKey:@"bgThermometerSerial"];
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    [plugin centralManager:(id)manager willRestoreState:@{CBCentralManagerRestoredStatePeripheralsKey:@[watch, thermometer]}];
+    check([plugin valueForKey:@"bgThermometerMeasurement"] == notify && [plugin valueForKey:@"bgPeripheral"] == watch,
+        @"Independent legacy thermometer and watch subscriptions restore on the shared central");
+    const uint8_t packet[] = {0xaa, 0x22, 0x0e, 0x24, 0xfe};
+    notify.value = [NSData dataWithBytes:packet length:sizeof(packet)];
+    [plugin peripheral:(id)thermometer didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.temperatureReadings.count == 1 &&
+        [plugin.temperatureReadings[0][@"readingValue"][@"temperature"] isEqual:@36.2],
+        @"A restored subscription delivers a live reading before JS or the powered-on callback");
+    manager.state = CBManagerStatePoweredOn;
+    [plugin centralManagerDidUpdateState:(id)manager];
+    check(!thermometer.subscriptions && !thermometer.lastRead && !thermometer.lastWritten &&
+        [plugin.watchDiagnostics.lastObject[@"message"][@"title"] isEqual:@"Thermometer connected"],
+        @"A restored thermometer alerts without resubscribing or issuing other GATT commands");
+    CDVInvokedUrlCommand *newToken = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@{@"token":@"new-token"}]
+        callbackId:@"new" className:@"BluetoothLePlugin" methodName:@"backgroundSyncJumperThermometerCredential"];
+    [plugin backgroundSyncJumperThermometerCredential:newToken];
+    [plugin centralManager:(id)manager didDisconnectPeripheral:(id)thermometer error:nil];
+    [plugin peripheral:(id)thermometer didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(!temperatureStore.state && plugin.temperatureReadings.count == 1 &&
+        [plugin valueForKey:@"bgPeripheral"] == watch && [plugin.bgStatus[@"ownsBluetooth"] boolValue],
+        @"Revoking the thermometer drops late readings and keeps the active watch connection");
 }
 
 static void testGlucoseConnectionNotifications(void) {
@@ -1750,6 +1885,8 @@ int main(void) {
         testBackgroundSOSAlerts();
         testGlucoseConnectionNotifications();
         testBackgroundGlucoseClockAndCredentials();
+        testThermometerFirstReading();
+        testThermometerRestoration();
         printf("Native restoration/ownership and BP/PO/steps history passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
     }
 }

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "BLEBackgroundGlucose.h"
+#import "BLEBackgroundTemperature.h"
 
 int main(void) {
     @autoreleasepool {
@@ -31,6 +32,25 @@ int main(void) {
         NSData *none = [@"{\"data\":{\"readingsStored\":0}}" dataUsingEncoding:NSUTF8StringEncoding];
         NSCAssert(BLEGlucoseUploadResult(200, stored) == BLEGlucoseDeliverySaved, @"Empty error fields do not block real success");
         NSCAssert(BLEGlucoseUploadResult(200, none) == BLEGlucoseDeliveryFailed, @"HTTP 200 can report that no reading was stored");
-        puts("EMPECS iOS decoder and upload outcomes passed");
+        NSDictionary *thermometer = @{@"device":@"jumper", @"readingType":@"temperature", @"source":@"mobile"};
+        const uint8_t manufacturer[] = {0x34, 0x12, 0x11, 0x22, 0x33, 0x44, 0xab, 0xcd, 0xfe};
+        NSString *temperatureSerial = BLETemperatureSerial([NSData dataWithBytes:manufacturer length:sizeof(manufacturer)]);
+        NSCAssert([temperatureSerial isEqual:@"jtm11223344abcd"], @"Jumper identity uses only manufacturer-data offsets 2 to 7");
+        NSCAssert(!BLETemperatureSerial([NSData dataWithBytes:manufacturer length:7]), @"Truncated manufacturer data is skipped");
+        const uint8_t forehead[] = {0xaa, 0x33, 0x0e, 0x24, 0x0f};
+        const uint8_t ear[] = {0xaa, 0x22, 0x0e, 0x24, 0xfe};
+        const uint8_t object[] = {0xaa, 0x55, 0x0e, 0x24, 0x31};
+        const uint8_t invalid[] = {0xaa, 0x33, 0x0e, 0x24, 0x00};
+        NSDictionary *temperature = BLETemperatureReading([NSData dataWithBytes:forehead length:sizeof(forehead)], temperatureSerial, thermometer, now, zone);
+        NSDictionary *expected = @{@"serial":@"jtm11223344abcd", @"device":@"jumper", @"readingType":@"temperature",
+            @"source":@"mobile", @"manual":@"false", @"date":@"2026-12-14T02:15:59Z", @"timezone":@"Asia/Manila",
+            @"readingValue":@{@"temperature":@36.2}, @"value":@[@36.2]};
+        NSCAssert([temperature isEqual:expected], @"Jumper upload matches the foreground payload");
+        NSCAssert([BLETemperatureReading([NSData dataWithBytes:ear length:sizeof(ear)], temperatureSerial, thermometer, now, zone) isEqual:temperature], @"Ear mode is a body reading");
+        NSCAssert(!BLETemperatureReading([NSData dataWithBytes:object length:sizeof(object)], temperatureSerial, thermometer, now, zone), @"Object mode is skipped");
+        NSCAssert(!BLETemperatureReading([NSData dataWithBytes:invalid length:sizeof(invalid)], temperatureSerial, thermometer, now, zone), @"Bad checksum is skipped");
+        NSCAssert(!BLETemperatureReading([NSData dataWithBytes:forehead length:sizeof(forehead) - 1], temperatureSerial, thermometer, now, zone), @"Short packet is skipped");
+        NSCAssert(!BLETemperatureReading([NSData dataWithBytes:forehead length:sizeof(forehead)], nil, thermometer, now, zone), @"A thermometer reading requires a verified serial");
+        puts("EMPECS and Jumper iOS decoders and upload outcomes passed");
     }
 }

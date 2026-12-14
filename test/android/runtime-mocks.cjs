@@ -59,7 +59,10 @@ module.exports = {
 'android/bluetooth/BluetoothStatusCodes.java': `package android.bluetooth; public final class BluetoothStatusCodes { public static final int SUCCESS=0; }`,
 'android/bluetooth/BluetoothProfile.java': `package android.bluetooth; public interface BluetoothProfile { int STATE_CONNECTED=2,STATE_DISCONNECTED=0; }`,
 'android/bluetooth/BluetoothManager.java': `package android.bluetooth; public class BluetoothManager { public final BluetoothAdapter adapter=new BluetoothAdapter(); public BluetoothAdapter getAdapter(){return adapter;} }`,
-'android/bluetooth/BluetoothAdapter.java': `package android.bluetooth; public class BluetoothAdapter { public static final String ACTION_STATE_CHANGED="adapter"; public boolean enabled=true; public final BluetoothDevice device=new BluetoothDevice(); public boolean isEnabled(){return enabled;} public BluetoothDevice getRemoteDevice(String address){device.address=address;return device;} }`,
+'android/bluetooth/BluetoothAdapter.java': `package android.bluetooth; import java.util.*; public class BluetoothAdapter {
+    public static final String ACTION_STATE_CHANGED="adapter"; public boolean enabled=true; public BluetoothDevice device=new BluetoothDevice();
+    public final Map<String,BluetoothDevice> devices=new HashMap<>(); public boolean isEnabled(){return enabled;}
+    public BluetoothDevice getRemoteDevice(String address){device=devices.computeIfAbsent(address, key->new BluetoothDevice());device.address=address;return device;} }`,
 'android/bluetooth/BluetoothDevice.java': `package android.bluetooth; import android.content.Context; public class BluetoothDevice { public static final int TRANSPORT_LE=2; public String address; public int connections;
     public BluetoothGatt gatt; public BluetoothGatt connectGatt(Context context,boolean auto,BluetoothGattCallback callbacks,int transport){connections++;gatt=new BluetoothGatt(this,callbacks);return gatt;} public String getAddress(){return address;} }`,
 'android/bluetooth/BluetoothGatt.java': `package android.bluetooth; import java.util.*; public class BluetoothGatt { public static final int GATT_SUCCESS=0; public final BluetoothDevice device; public final BluetoothGattCallback callbacks;
@@ -89,8 +92,12 @@ module.exports = {
 `,
 'com/hme/bluetoothle/background/BLEBackgroundStore.java': `package com.hme.bluetoothle.background; import android.content.Context;
     public final class BLEBackgroundStore { public static BLEBackgroundRecovery current; public static BLEBackgroundRecovery recovery(Context context) throws Exception {return current;}
-    public static org.json.JSONObject glucoseOptions;
-    public static org.json.JSONObject glucose(Context context){return BLEBackgroundGlucoseMonitor.valid(glucoseOptions);}
-    public static void saveGlucose(Context context,org.json.JSONObject options){glucoseOptions=options;} }
+    public static org.json.JSONObject glucoseOptions, thermometerOptions;
+    public static org.json.JSONObject reading(Context context,BLEBackgroundReadingMonitor.Kind kind){
+        return BLEBackgroundReadingMonitor.valid(kind==BLEBackgroundReadingMonitor.Kind.GLUCOSE ? glucoseOptions : thermometerOptions);
+    }
+    public static void saveReading(Context context,BLEBackgroundReadingMonitor.Kind kind,org.json.JSONObject options){
+        if(kind==BLEBackgroundReadingMonitor.Kind.GLUCOSE) glucoseOptions=options; else thermometerOptions=options;
+    } }
 `
 };

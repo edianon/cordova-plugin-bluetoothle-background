@@ -2,9 +2,9 @@
 
 A native iOS and Android companion for **`cordova-plugin-bluetoothle` 6.7.4**. It handles configured BLE notifications, acknowledgements and HTTP reporting while the app is backgrounded. Foreground BLE continues through the original plugin. iOS reuses its Bluetooth manager; Android retires the parent's GATT clients before the foreground service opens its exclusive GATT client.
 
-The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. An independent opt-in EMPECS glucose monitor sends live meter readings to a host-prepared endpoint. The host supplies API destinations, authentication, and reading metadata.
+The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. Independent opt-in EMPECS glucose and Jumper thermometer monitors send live readings to host-prepared endpoints. The host supplies API destinations, authentication, and reading metadata.
 
-Current version: **0.5.0 (unpublished)**. Native glucose decoder tests are included; glucose-meter behavior and host app integration still need validation before release.
+Current version: **0.6.0 (unpublished)**. Native glucose and temperature decoder tests are included; physical meter behavior and host app integration still need validation before release.
 
 ## iOS native recovery (0.3.0)
 
@@ -289,6 +289,30 @@ The plugin connects to the selected meter's standard Glucose Service (`1808`), s
 
 The configuration is opt-in and scoped to the supplied session. On Android it is encrypted with the other background credentials; on iOS it is stored in device-only Keychain when Core Bluetooth restoration is enabled. Call `syncEmpecsGlucoseCredential(currentToken)` after sign-in to retain the saved configuration only when its `x-auth-token` matches the current account. Omit the options to `setEmpecsGlucose()` to clear it. Expiry and HTTP 401/403 revoke the configuration. Transport failures have no durable retry queue, and OS scheduling, Bluetooth availability, meter range and network access still affect delivery.
 
+## Jumper background temperature monitoring
+
+Configure it while the app is visible and foreground Bluetooth ownership is released. It uses the same HTTPS endpoint, session, headers, patient and reading metadata, and notification options as `setEmpecsGlucose()`:
+
+```ts
+await background.setJumperThermometer({
+    deviceId: selectedThermometer.id, // iOS: peripheral UUID; Android: Bluetooth address
+    session,
+    patientId,
+    url: preparedTemperatureURL,
+    headers: preparedHeaders, // Includes x-auth-token
+    device: apiDeviceId,
+    readingType: temperatureReadingTypeId,
+    source: apiSourceId,
+    notifyUpload: true,
+    notifyReceived: false,
+    notifyConnection: true // Optional; defaults to true
+});
+```
+
+On iOS the native monitor scans for the configured peripheral using the Jumper service UUIDs and derives the `jtm` serial from six manufacturer-data bytes; it caches that serial for later connections. On Android the serial is `jtm` plus the configured Bluetooth address without colons. The monitor subscribes to `FFF0/FFF3` or the legacy Jumper service/characteristic. It accepts valid five-byte ear and forehead packets with the expected checksum and uploads Celsius values with the phone's receipt time and time zone. Object-mode readings and invalid packets are skipped. There are no thermometer history commands.
+
+Use `syncJumperThermometerCredential(currentToken)` on login/credential refresh and `setJumperThermometer()` to clear the configuration. Connection, receipt, and upload alerts use the same options as EMPECS and are configured independently. The thermometer uses the same BLE owner and has its own session configuration and GATT connection.
+
 ## Simple TypeScript usage
 
 After the platform/device-ready event and the existing plugin's Bluetooth initialization:
@@ -469,6 +493,13 @@ To publish on GitHub, put this directory's contents in your chosen repository, i
 
 
 ## Versions
+
+### v0.6.0 — Jumper thermometer monitoring (unpublished)
+
+- Add opt-in iOS and Android live temperature monitoring for selected Jumper thermometers, including the current and legacy GATT service profiles.
+- Derive the thermometer serial from iOS manufacturer data or the configured Android Bluetooth address; decode valid ear/forehead packets into Celsius readings with receipt timestamps.
+- Add independent account-scoped configuration, restoration, credential synchronization and optional connection/receipt/upload alerts.
+- Add native thermometer decoder and Android service/recovery coverage. No npm publication has been performed.
 
 ### v0.5.0 — EMPECS glucose monitoring (unpublished)
 

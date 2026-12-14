@@ -93,22 +93,29 @@ public final class BLEBackgroundStore implements BLEBackgroundRecovery.Storage {
     @Override public JSONObject loadCursors() throws Exception { return read("cursors"); }
     @Override public void saveCursors(JSONObject cursors) throws Exception { write("cursors", cursors); }
 
-    static JSONObject glucose(Context context) throws Exception {
+    static JSONObject reading(Context context, BLEBackgroundReadingMonitor.Kind kind) throws Exception {
         BLEBackgroundStore store = new BLEBackgroundStore(context);
-        if (store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).getBoolean("glucoseBlocked", true)) return null;
-        return BLEBackgroundGlucoseMonitor.valid(store.read("empecs-glucose"));
+        String blockedKey = kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE ? "glucoseBlocked" : "thermometerBlocked";
+        if (store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).getBoolean(blockedKey, true)) return null;
+        return BLEBackgroundReadingMonitor.valid(store.read(readingRecord(kind)));
     }
 
-    static void saveGlucose(Context context, JSONObject options) throws Exception {
+    private static String readingRecord(BLEBackgroundReadingMonitor.Kind kind) {
+        return kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE ? "empecs-glucose" : "jumper-thermometer";
+    }
+
+    static void saveReading(Context context, BLEBackgroundReadingMonitor.Kind kind, JSONObject options) throws Exception {
         BLEBackgroundStore store = new BLEBackgroundStore(context);
+        String record = readingRecord(kind);
+        String blockedKey = kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE ? "glucoseBlocked" : "thermometerBlocked";
         if (options == null) {
-            boolean blocked = store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean("glucoseBlocked", true).commit();
-            new AtomicFile(new File(store.directory, "empecs-glucose")).delete();
-            if (!blocked) throw new IOException("Could not persist EMPECS recovery revocation.");
+            boolean blocked = store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean(blockedKey, true).commit();
+            new AtomicFile(new File(store.directory, record)).delete();
+            if (!blocked) throw new IOException("Could not persist reading recovery revocation.");
         } else {
-            store.write("empecs-glucose", options);
-            if (!store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean("glucoseBlocked", false).commit())
-                throw new IOException("Could not enable EMPECS recovery storage.");
+            store.write(record, options);
+            if (!store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean(blockedKey, false).commit())
+                throw new IOException("Could not enable reading recovery storage.");
         }
     }
 }

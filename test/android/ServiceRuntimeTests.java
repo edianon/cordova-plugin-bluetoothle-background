@@ -411,7 +411,8 @@ public final class ServiceRuntimeTests {
         service.suspend(error -> check(error == null, "Glucose releases GATT on foreground handoff"));
         check(reconnected.closed && !service.ownsBluetooth() && notifications.delivered.size() == 6,
             "Foreground handoff releases ownership silently");
-        service.configureGlucose(new JSONObject(BLEBackgroundStore.glucoseOptions.toString()).put("notifyConnection", false));
+        service.configureReading(BLEBackgroundReadingMonitor.Kind.GLUCOSE,
+            new JSONObject(BLEBackgroundStore.glucoseOptions.toString()).put("notifyConnection", false));
         service.activate();
         BluetoothGatt muted = service.getSystemService(BluetoothManager.class).adapter.device.gatt;
         muted.callbacks.onConnectionStateChange(muted, 0, BluetoothProfile.STATE_CONNECTED); Handler.idle();
@@ -419,6 +420,88 @@ public final class ServiceRuntimeTests {
         check(notifications.delivered.size() == 6, "Disabling connection alerts mutes connect and disconnect");
         service.onDestroy();
         BLEBackgroundStore.glucoseOptions = null;
+        stepPostResponse = null;
+    }
+
+    private static void backgroundTemperatureWithoutWatch() throws Exception {
+        setup(new RecoveryHistoryTests.Memory(), false).revoke();
+        String address = "11:22:33:44:AB:CD";
+        JSONObject options = obj("deviceId", address, "session", session(), "patientId", "runtime-account",
+            "url", "https://example.invalid/temperature", "headers", obj("x-auth-token", "synthetic"),
+            "device", "jumper", "readingType", "temperature", "source", "mobile", "notifyReceived", true, "notifyUpload", true);
+        check(BLEBackgroundReadingMonitor.valid(new JSONObject(options.toString()).put("deviceId", "wrong")) == null,
+            "Reject an invalid Android Bluetooth address");
+        for (boolean legacy : new boolean[]{false, true}) {
+            BLEBackgroundStore.thermometerOptions = legacy ? new JSONObject(options.toString()).put("serial", "ignored") : options;
+            BLEBackgroundService service = service();
+            BluetoothGatt gatt = recover(service);
+            UUID serviceId = BLEBackgroundProtocol.uuid(legacy ? "cdeacb80-5235-4c07-8846-93a37ee6b86d" : "FFF0");
+            UUID characteristic = BLEBackgroundProtocol.uuid(legacy ? "cdeacb81-5235-4c07-8846-93a37ee6b86d" : "FFF3");
+            BluetoothGattService measurement = new BluetoothGattService(serviceId);
+            gatt.services.put(serviceId, measurement);
+            BluetoothGattCharacteristic thermometer = new BluetoothGattCharacteristic(measurement, characteristic);
+            gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_CONNECTED);
+            gatt.callbacks.onServicesDiscovered(gatt, 0);
+            Handler.idle();
+            check(gatt.subscriptions == 1 && gatt.reads == 0 && gatt.writes.isEmpty(),
+                "Thermometer subscribes to the live characteristic without reading serial or writing to GATT");
+            int before = posts.get();
+            byte[] valid = {(byte) 0xaa, 0x33, 0x0e, 0x24, 0x0f};
+            gatt.callbacks.onCharacteristicChanged(gatt, thermometer, valid);
+            Handler.idle();
+            check(posts.get() == before, "Early temperature waits for subscription confirmation");
+            stepPostResponse = "{}";
+            gatt.callbacks.onDescriptorWrite(gatt, thermometer.getDescriptor(BLEBackgroundProtocol.uuid("2902")), 0);
+            Handler.idle();
+            awaitPosts(before + 1);
+            JSONObject reading = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
+            check(reading.getString("serial").equals("jtm11223344abcd") && reading.getString("manual").equals("false") &&
+                reading.getString("device").equals("jumper") && reading.getString("timezone").equals(java.time.ZoneId.systemDefault().getId()) &&
+                reading.getJSONObject("readingValue").getDouble("temperature") == 36.2 && reading.getJSONArray("value").getDouble(0) == 36.2,
+                "Native payload matches the foreground temperature reading");
+            java.time.Instant.parse(reading.getString("date"));
+            NotificationManager manager = service.getSystemService(NotificationManager.class);
+            List<Notification> alerts = manager.delivered;
+            check(alerts.size() == 3 && alerts.get(0).title.equals("Thermometer connected") &&
+                alerts.get(1).title.equals("Temperature reading received") &&
+                alerts.get(2).text.equals("A new temperature reading has been uploaded."),
+                "Connection, testing receipt and stored reading post separate alerts");
+            gatt.callbacks.onCharacteristicChanged(gatt, thermometer, new byte[]{(byte) 0xaa, 0x55, 0x0e, 0x24, 0x31});
+            gatt.callbacks.onCharacteristicChanged(gatt, thermometer, new byte[]{(byte) 0xaa, 0x33, 0x0e, 0x24, 0x00});
+            Handler.idle();
+            check(posts.get() == before + 1 && alerts.size() == 3, "Object mode and invalid checksums produce no upload or alert");
+            stepPostResponse = "{\"message\":\"DUPLICATE reading\"}";
+            codes.add(409);
+            gatt.callbacks.onCharacteristicChanged(gatt, thermometer, valid);
+            Handler.idle();
+            awaitPosts(before + 2);
+            check(alerts.size() == 4 && alerts.get(3).title.equals("Temperature reading received"), "A duplicate is delivered silently");
+            gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED);
+            Handler.idle();
+            check(gatt.closed && alerts.get(alerts.size() - 1).title.equals("Thermometer disconnected"), "A lost thermometer connection alerts and releases its GATT client");
+            service.onDestroy();
+        }
+        setup(new RecoveryHistoryTests.Memory(), false);
+        BLEBackgroundStore.thermometerOptions = options;
+        BLEBackgroundStore.glucoseOptions = new JSONObject(options.toString()).put("deviceId", "22:33:44:55:66:77");
+        BLEBackgroundService shared = service();
+        BluetoothGatt watch = recover(shared);
+        BluetoothAdapter adapter = shared.getSystemService(BluetoothManager.class).adapter;
+        BluetoothGatt temperatureGatt = adapter.devices.get(address).gatt;
+        BluetoothGatt glucoseGatt = adapter.devices.get("22:33:44:55:66:77").gatt;
+        check(watch != temperatureGatt && watch != glucoseGatt && temperatureGatt != glucoseGatt,
+            "Watch, glucose and temperature use separate connections in one service");
+        subscribe(watch, false);
+        shared.configureReading(BLEBackgroundReadingMonitor.Kind.THERMOMETER, null);
+        check(temperatureGatt.closed && !watch.closed && !glucoseGatt.closed && shared.ownsBluetooth(),
+            "Revoking only the thermometer leaves the watch and glucose connected");
+        shared.suspend(error -> check(error == null, "The shared foreground handoff succeeds"));
+        watch.callbacks.onConnectionStateChange(watch, 0, BluetoothProfile.STATE_DISCONNECTED);
+        Handler.idle();
+        check(watch.closed && glucoseGatt.closed && !shared.ownsBluetooth(), "Foreground handoff closes every remaining GATT client");
+        shared.onDestroy();
+        BLEBackgroundStore.glucoseOptions = null;
+        BLEBackgroundStore.thermometerOptions = null;
         stepPostResponse = null;
     }
 
@@ -470,6 +553,7 @@ public final class ServiceRuntimeTests {
         backgroundSOSAlerts();
         backgroundStepReplacement();
         backgroundGlucoseWithoutWatch();
+        backgroundTemperatureWithoutWatch();
         System.out.println(checks+" production Android service/boot checks passed with mocked Android/BLE/storage/HTTP boundaries.");
     }
 }

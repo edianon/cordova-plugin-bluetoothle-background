@@ -30,6 +30,8 @@ exports.setSession = function (session, notifications) {
 exports.setUrionBPHistory = function (options) { return call('backgroundSetUrionBPHistory', options); };
 exports.setEmpecsGlucose = function (options) { return call('backgroundSetEmpecsGlucose', options); };
 exports.syncEmpecsGlucoseCredential = function (token) { return call('backgroundSyncEmpecsGlucoseCredential', { token: token }); };
+exports.setJumperThermometer = function (options) { return call('backgroundSetJumperThermometer', options); };
+exports.syncJumperThermometerCredential = function (token) { return call('backgroundSyncJumperThermometerCredential', { token: token }); };
 exports.armUrionStepsTest = function (session, delaySeconds) {
     return call('backgroundArmUrionStepsTest', delaySeconds === undefined ? session : Object.assign({}, session, { delaySeconds: delaySeconds }));
 };

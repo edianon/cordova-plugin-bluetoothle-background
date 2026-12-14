@@ -15,7 +15,14 @@ public final class BLEBackgroundRecoveryReceiver extends BroadcastReceiver {
             BLEBackgroundRecovery recovery = BLEBackgroundStore.recovery(context);
             boolean watch = recovery.active(System.currentTimeMillis() / 1000.0);
             if (!watch) recovery.revoke();
-            if (!watch && BLEBackgroundStore.glucose(context) == null) return;
+            if (!watch) {
+                boolean reading = false;
+                for (BLEBackgroundReadingMonitor.Kind kind : BLEBackgroundReadingMonitor.Kind.values()) {
+                    try { reading |= BLEBackgroundStore.reading(context, kind) != null; }
+                    catch (Exception error) { Log.w("BLEBackground", "One saved reading configuration is unavailable."); }
+                }
+                if (!reading) return;
+            }
             context.startForegroundService(new Intent(context, BLEBackgroundService.class).setAction(BLEBackgroundService.RECOVER));
         } catch (Exception error) {
             // OEM policy, restricted battery state, missing permission or secure storage can prevent recovery.

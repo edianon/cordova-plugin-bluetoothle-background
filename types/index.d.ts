@@ -180,6 +180,11 @@ export interface EmpecsGlucoseConfiguration {
 export function setEmpecsGlucose(options?: EmpecsGlucoseConfiguration): Promise<Status>;
 /** Retain a restored configuration only if its prepared authorization matches the signed-in credential. */
 export function syncEmpecsGlucoseCredential(token: string): Promise<Status>;
+/** The native monitor derives the serial for the selected Jumper from Bluetooth. */
+export type JumperThermometerConfiguration = EmpecsGlucoseConfiguration;
+/** Prepare the authorized Jumper while visible, or omit options to revoke its configuration. */
+export function setJumperThermometer(options?: JumperThermometerConfiguration): Promise<Status>;
+export function syncJumperThermometerCredential(token: string): Promise<Status>;
 /** iOS only. Test replacement once with the current session and configured steps.
  * delaySeconds counts from background entry. Zero or omitted runs at connection readiness.
  * iOS suspension can postpone the timer. A pending test can survive a background BLE relaunch. */

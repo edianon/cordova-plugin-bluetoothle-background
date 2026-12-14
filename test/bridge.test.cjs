@@ -40,6 +40,23 @@ test('native failures and browser-only usage reject clearly', async () => {
     await assert.rejects(bridge.getStatus(), /native iOS/);
 });
 
+test('thermometer configuration and credential use independent actions on the shared service', async t => {
+    const options = { deviceId: 'thermometer' };
+    const calls = [];
+    t.after(() => { delete global.cordova; });
+    global.cordova = { exec(resolve, reject, service, method, args) {
+        calls.push({ service, method, args }); resolve({});
+    } };
+    await bridge.setJumperThermometer(options);
+    await bridge.syncJumperThermometerCredential('synthetic-token');
+    await bridge.setJumperThermometer();
+    assert.deepEqual(calls, [
+        { service: 'BluetoothLePlugin', method: 'backgroundSetJumperThermometer', args: [options] },
+        { service: 'BluetoothLePlugin', method: 'backgroundSyncJumperThermometerCredential', args: [{ token: 'synthetic-token' }] },
+        { service: 'BluetoothLePlugin', method: 'backgroundSetJumperThermometer', args: [{}] }
+    ]);
+});
+
 test('a timed step test passes seconds separately from the saved session', async t => {
     const session = { accountId: 'test', expiresAt: 4000000000 };
     t.after(() => { delete global.cordova; });
