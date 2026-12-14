@@ -95,26 +95,19 @@ public final class BLEBackgroundStore implements BLEBackgroundRecovery.Storage {
 
     static JSONObject reading(Context context, BLEBackgroundReadingMonitor.Kind kind) throws Exception {
         BLEBackgroundStore store = new BLEBackgroundStore(context);
-        String blockedKey = kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE ? "glucoseBlocked" : "thermometerBlocked";
-        if (store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).getBoolean(blockedKey, true)) return null;
-        return BLEBackgroundReadingMonitor.valid(store.read(readingRecord(kind)));
-    }
-
-    private static String readingRecord(BLEBackgroundReadingMonitor.Kind kind) {
-        return kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE ? "empecs-glucose" : "jumper-thermometer";
+        if (store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).getBoolean(kind.blockedKey, true)) return null;
+        return BLEBackgroundReadingMonitor.valid(store.read(kind.record));
     }
 
     static void saveReading(Context context, BLEBackgroundReadingMonitor.Kind kind, JSONObject options) throws Exception {
         BLEBackgroundStore store = new BLEBackgroundStore(context);
-        String record = readingRecord(kind);
-        String blockedKey = kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE ? "glucoseBlocked" : "thermometerBlocked";
         if (options == null) {
-            boolean blocked = store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean(blockedKey, true).commit();
-            new AtomicFile(new File(store.directory, record)).delete();
+            boolean blocked = store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean(kind.blockedKey, true).commit();
+            new AtomicFile(new File(store.directory, kind.record)).delete();
             if (!blocked) throw new IOException("Could not persist reading recovery revocation.");
         } else {
-            store.write(record, options);
-            if (!store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean(blockedKey, false).commit())
+            store.write(kind.record, options);
+            if (!store.context.getSharedPreferences("ble-background-recovery", Context.MODE_PRIVATE).edit().putBoolean(kind.blockedKey, false).commit())
                 throw new IOException("Could not enable reading recovery storage.");
         }
     }

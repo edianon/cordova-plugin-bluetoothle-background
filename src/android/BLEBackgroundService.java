@@ -84,20 +84,24 @@ public final class BLEBackgroundService extends Service {
 
     private void installReadingMonitor(BLEBackgroundReadingMonitor.Kind kind) {
         boolean glucose = kind == BLEBackgroundReadingMonitor.Kind.GLUCOSE;
-        String channel = glucose ? "bluetoothle_background_glucose" : "bluetoothle_background_temperature";
-        String measurement = glucose ? "Glucose" : "Temperature";
-        String device = glucose ? "Glucose meter" : "Thermometer";
-        int notificationId = glucose ? 0x424c70 : 0x424c72;
+        String channel = "bluetoothle_background_" + kind.eventPrefix;
+        String device = kind.deviceName;
+        int notificationId = kind.notificationId;
         BLEBackgroundReadingMonitor monitor = new BLEBackgroundReadingMonitor(kind, this, main, new BLEBackgroundReadingMonitor.Host() {
             @Override public void event(String name, JSONObject details) { record(name, details); }
             @Override public void notification(boolean diagnostic, String title, String message) {
                 postLocalNotification(diagnostic ? channel + "_test" : channel,
-                    measurement + (diagnostic ? " diagnostics" : " uploads"), notificationId, UUID.randomUUID().toString(),
+                    kind.readingName + (diagnostic ? " diagnostics" : " uploads"), notificationId, UUID.randomUUID().toString(),
                     BLEBackgroundProtocol.object("title", title, "body", message));
+            }
+            @Override public void oximeterStarted() {
+                postLocalNotification(channel + "_started", "Pulse oximeter reading started", notificationId + 2, UUID.randomUUID().toString(),
+                    BLEBackgroundProtocol.object("title", "Pulse oximeter reading started",
+                        "body", "Your reading will be uploaded after you remove your finger from the pulse oximeter."));
             }
             @Override public void connectionNotification(boolean connected) {
                 String title = device + (connected ? " connected" : " disconnected");
-                String name = glucose ? "EMPECS" : "The thermometer";
+                String name = glucose ? "EMPECS" : "The " + device.toLowerCase(Locale.ROOT);
                 String message = connected ? name + " is connected over Bluetooth." : name + " Bluetooth connection ended.";
                 postLocalNotification(channel + "_connection", device + " connection", notificationId + 1,
                     UUID.randomUUID().toString(), BLEBackgroundProtocol.object("title", title, "body", message));
@@ -106,7 +110,7 @@ public final class BLEBackgroundService extends Service {
         }, wakeLock, cancellations);
         readingMonitors.put(kind, monitor);
         try { monitor.configure(BLEBackgroundStore.reading(this, kind)); }
-        catch (Exception error) { record(glucose ? "glucose_recovery_unavailable" : "temperature_recovery_unavailable", new JSONObject()); }
+        catch (Exception error) { record(kind.eventPrefix + "_recovery_unavailable", new JSONObject()); }
     }
     private Notification notification(JSONObject config) {
         JSONObject options = config == null ? null : config.optJSONObject("android");

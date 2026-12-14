@@ -185,6 +185,13 @@ export type JumperThermometerConfiguration = EmpecsGlucoseConfiguration;
 /** Prepare the authorized Jumper while visible, or omit options to revoke its configuration. */
 export function setJumperThermometer(options?: JumperThermometerConfiguration): Promise<Status>;
 export function syncJumperThermometerCredential(token: string): Promise<Status>;
+export interface JumperOximeterConfiguration extends EmpecsGlucoseConfiguration {
+    /** Show the finger-removal prompt when the first valid sample arrives. Defaults to true. */
+    notifyStarted?: boolean;
+}
+/** Prepare the authorized Jumper oximeter while visible, or omit options to revoke its configuration. */
+export function setJumperOximeter(options?: JumperOximeterConfiguration): Promise<Status>;
+export function syncJumperOximeterCredential(token: string): Promise<Status>;
 /** iOS only. Test replacement once with the current session and configured steps.
  * delaySeconds counts from background entry. Zero or omitted runs at connection readiness.
  * iOS suspension can postpone the timer. A pending test can survive a background BLE relaunch. */

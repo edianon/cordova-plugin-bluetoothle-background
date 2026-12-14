@@ -505,6 +505,77 @@ public final class ServiceRuntimeTests {
         stepPostResponse = null;
     }
 
+    private static void backgroundOximeterFinalReading() throws Exception {
+        setup(new RecoveryHistoryTests.Memory(), false).revoke();
+        BLEBackgroundStore.oximeterOptions = obj("deviceId", "11:22:33:44:AB:CD", "session", session(), "patientId", "runtime-account",
+            "url", "https://example.invalid/oxygen", "headers", obj("x-auth-token", "synthetic"),
+            "device", "jumper", "readingType", "oxygen", "source", "mobile", "notifyReceived", true, "notifyUpload", true);
+        BLEBackgroundService service = service();
+        BluetoothGatt gatt = recover(service);
+        UUID serviceId = BLEBackgroundProtocol.uuid("cdeacb80-5235-4c07-8846-93a37ee6b86d");
+        BluetoothGattService measurement = new BluetoothGattService(serviceId);
+        gatt.services.put(serviceId, measurement);
+        BluetoothGattCharacteristic oximeter = new BluetoothGattCharacteristic(measurement,
+            BLEBackgroundProtocol.uuid("cdeacb81-5235-4c07-8846-93a37ee6b86d"));
+        gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_CONNECTED);
+        gatt.callbacks.onServicesDiscovered(gatt, 0);
+        gatt.callbacks.onDescriptorWrite(gatt, oximeter.getDescriptor(BLEBackgroundProtocol.uuid("2902")), 0);
+        Handler.idle();
+        check(gatt.subscriptions == 1 && gatt.reads == 0 && gatt.writes.isEmpty(), "Jumper oximeter subscribes to live data");
+        int before = posts.get();
+        List<Notification> alerts = service.getSystemService(NotificationManager.class).delivered;
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, new byte[]{(byte) 0x81, 0, 0});
+        Handler.idle();
+        check(alerts.size() == 1 && posts.get() == before, "Invalid samples stay silent");
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, new byte[]{(byte) 0x81, 80, 96});
+        Handler.idle();
+        check(alerts.size() == 2 && alerts.get(1).title.equals("Pulse oximeter reading started") &&
+            alerts.get(1).text.equals("Your reading will be uploaded after you remove your finger from the pulse oximeter."),
+            "The first sample posts the finger-removal instructions");
+        Handler.advance(1500);
+        byte[] finalPacket = {(byte) 0x81, 83, 98};
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, finalPacket);
+        Handler.idle();
+        Handler.advance(1999);
+        check(posts.get() == before && alerts.size() == 2, "New samples delay upload and produce no extra start notification");
+        stepPostResponse = "{}";
+        Handler.advance(1);
+        awaitPosts(before + 1);
+        JSONObject reading = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
+        check(reading.getString("serial").equals("jpo11223344abcd") && reading.getJSONArray("value").getInt(0) == 98 &&
+            reading.getJSONArray("value").getInt(1) == 83 && reading.getJSONObject("readingValue").getInt("spo2") == 98 &&
+            reading.getJSONObject("readingValue").getInt("pulseRate") == 83, "Only the last pair is posted under the address-derived serial");
+        check(alerts.size() == 4 && alerts.get(2).title.equals("Blood oxygen reading received") &&
+            alerts.get(3).title.equals("Blood oxygen reading uploaded"), "Final receipt and upload are reported once");
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, finalPacket);
+        Handler.idle();
+        check(alerts.size() == 5 && alerts.get(4).title.equals("Pulse oximeter reading started"), "A new stream gets a new prompt");
+        gatt.callbacks.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED);
+        Handler.idle();
+        Handler.advance(2000);
+        check(posts.get() == before + 1 && alerts.get(alerts.size() - 1).title.equals("Pulse oximeter disconnected"),
+            "An interrupted stream is discarded at disconnect");
+        service.onDestroy();
+
+        BLEBackgroundStore.oximeterOptions.put("notifyStarted", false);
+        BLEBackgroundService mutedService = service();
+        BluetoothGatt mutedGatt = recover(mutedService);
+        mutedGatt.services.put(serviceId, measurement);
+        mutedGatt.callbacks.onConnectionStateChange(mutedGatt, 0, BluetoothProfile.STATE_CONNECTED);
+        mutedGatt.callbacks.onServicesDiscovered(mutedGatt, 0);
+        mutedGatt.callbacks.onDescriptorWrite(mutedGatt, oximeter.getDescriptor(BLEBackgroundProtocol.uuid("2902")), 0);
+        mutedGatt.callbacks.onCharacteristicChanged(mutedGatt, oximeter, finalPacket);
+        Handler.idle();
+        Handler.advance(2000);
+        awaitPosts(before + 2);
+        List<Notification> mutedAlerts = mutedService.getSystemService(NotificationManager.class).delivered;
+        check(mutedAlerts.size() == 3 && mutedAlerts.get(2).title.equals("Blood oxygen reading uploaded"),
+            "Turning off the prompt still allows diagnostic receipt and upload confirmation");
+        mutedService.onDestroy();
+        BLEBackgroundStore.oximeterOptions = null;
+        stepPostResponse = null;
+    }
+
     public static void main(String[] args) throws Exception {
         URL.setURLStreamHandlerFactory(protocol -> {
             if(!"https".equals(protocol))return null;
@@ -554,6 +625,7 @@ public final class ServiceRuntimeTests {
         backgroundStepReplacement();
         backgroundGlucoseWithoutWatch();
         backgroundTemperatureWithoutWatch();
+        backgroundOximeterFinalReading();
         System.out.println(checks+" production Android service/boot checks passed with mocked Android/BLE/storage/HTTP boundaries.");
     }
 }

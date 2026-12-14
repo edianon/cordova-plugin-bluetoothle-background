@@ -148,12 +148,22 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
                 if (!visible || ownership.ownsBluetooth || recovery == null) throw new IllegalStateException("Prepare history while visible with ownership released.");
                 recovery.setHistory(options, BLEBackgroundService.now()); callback.success(status()); break;
             case "backgroundSyncEmpecsGlucoseCredential":
+                syncReadingCredential(Kind.GLUCOSE, options);
+                callback.success(status()); break;
             case "backgroundSyncJumperThermometerCredential":
-                syncReadingCredential("backgroundSyncEmpecsGlucoseCredential".equals(action) ? Kind.GLUCOSE : Kind.THERMOMETER, options);
+                syncReadingCredential(Kind.THERMOMETER, options);
+                callback.success(status()); break;
+            case "backgroundSyncJumperOximeterCredential":
+                syncReadingCredential(Kind.OXIMETER, options);
                 callback.success(status()); break;
             case "backgroundSetEmpecsGlucose":
+                prepareReading(Kind.GLUCOSE, options, callback);
+                break;
             case "backgroundSetJumperThermometer":
-                prepareReading("backgroundSetEmpecsGlucose".equals(action) ? Kind.GLUCOSE : Kind.THERMOMETER, options, callback);
+                prepareReading(Kind.THERMOMETER, options, callback);
+                break;
+            case "backgroundSetJumperOximeter":
+                prepareReading(Kind.OXIMETER, options, callback);
                 break;
             case "backgroundStart":
                 if (!visible || !supported() || configuration == null || ownership.ownsBluetooth || !stopCallbacks.isEmpty()) throw new IllegalStateException("Start while visible with Bluetooth configured and ownership released.");
@@ -213,10 +223,12 @@ public final class BLEBackgroundPlugin extends BluetoothLePlugin implements BLEB
         if (!visible || !supported() || ownership.ownsBluetooth || startCallback != null || !stopCallbacks.isEmpty() || reading == null ||
             (configuration != null && configuration.optString("deviceId").equalsIgnoreCase(reading.optString("deviceId"))))
             throw new IllegalStateException("Prepare the device with valid credentials and Bluetooth released in the foreground.");
-        Kind otherKind = kind == Kind.GLUCOSE ? Kind.THERMOMETER : Kind.GLUCOSE;
-        JSONObject other = BLEBackgroundStore.reading(cordova.getContext(), otherKind);
-        if (other != null && other.optString("deviceId").equalsIgnoreCase(reading.optString("deviceId")))
-            throw new IllegalStateException("This peripheral already has another background reading configuration.");
+        for (Kind otherKind : Kind.values()) {
+            if (otherKind == kind) continue;
+            JSONObject other = BLEBackgroundStore.reading(cordova.getContext(), otherKind);
+            if (other != null && other.optString("deviceId").equalsIgnoreCase(reading.optString("deviceId")))
+                throw new IllegalStateException("This peripheral already has another background reading configuration.");
+        }
         pendingKind = kind;
         pendingReading = reading;
         prepareService(callback);

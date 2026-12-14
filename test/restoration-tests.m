@@ -12,6 +12,7 @@ extern NSUInteger MockForegroundDiscoveries;
 extern NSDictionary *MockForegroundInitializeOptions;
 extern NSDictionary *MockPeripheralInitializeOptions;
 static void check(BOOL condition, NSString *message) { checks++; if (!condition) { NSLog(@"FAIL: %@", message); exit(1); } }
+@class BLEBackgroundJumper;
 @interface BLEBackgroundPlugin (Testing)
 + (instancetype)sharedPlugin;
 - (BOOL)bgInstallConfiguration:(NSDictionary *)configuration error:(NSError **)error;
@@ -21,7 +22,9 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 - (void)bgCreateManager;
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details;
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion;
-- (void)bgUploadLiveReading:(NSDictionary *)reading thermometer:(BOOL)thermometer;
+- (void)bgPrepareJumpers;
+- (void)bgUploadLiveReading:(NSDictionary *)reading jumper:(BLEBackgroundJumper *)jumper;
+- (void)bgScheduleOximeterQuietPeriod:(dispatch_block_t)completion;
 @end
 @interface MemoryStore : BLEBackgroundStore
 @property(nonatomic) NSDictionary *state;
@@ -118,6 +121,8 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic) NSMutableArray<NSDictionary *> *uploadNotifications;
 @property(nonatomic) NSMutableArray<NSDictionary *> *watchDiagnostics;
 @property(nonatomic) NSMutableArray<NSDictionary *> *temperatureReadings;
+@property(nonatomic) NSMutableArray<NSDictionary *> *oximeterReadings;
+@property(nonatomic, copy) dispatch_block_t oximeterQuietCompletion;
 @property(nonatomic) FakeCentral *recreatedManager;
 @property(nonatomic) NSUInteger managerCreations;
 @property(nonatomic, copy) void (^settledState)(void);
@@ -129,6 +134,7 @@ static TestPlugin *launchPlugin;
 @implementation TestPlugin
 + (instancetype)sharedPlugin { return launchPlugin; }
 - (void)prepare:(NSDictionary *)saved store:(MemoryStore *)store central:(FakeCentral *)central {
+    [self bgPrepareJumpers];
     self.testEvents = [NSMutableArray array]; self.posts = [NSMutableArray array];
     self.historyPosts = [NSMutableArray array]; self.historyStatuses = [NSMutableArray array];
     self.stepRequests = [NSMutableArray array];
@@ -160,10 +166,16 @@ static TestPlugin *launchPlugin;
     centralManager = (id)self.recreatedManager;
 }
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details { [self.testEvents addObject:@{@"event":event, @"details":details}]; }
-- (void)bgUploadLiveReading:(NSDictionary *)reading thermometer:(BOOL)thermometer {
-    if (thermometer && self.temperatureReadings) {
+- (void)bgUploadLiveReading:(NSDictionary *)reading jumper:(BLEBackgroundJumper *)jumper {
+    if ((id)jumper == [self valueForKey:@"bgOximeter"] && self.oximeterReadings) {
+        if (reading) [self.oximeterReadings addObject:reading];
+    } else if ((id)jumper == [self valueForKey:@"bgThermometer"] && self.temperatureReadings) {
         if (reading) [self.temperatureReadings addObject:reading];
-    } else [super bgUploadLiveReading:reading thermometer:thermometer];
+    } else [super bgUploadLiveReading:reading jumper:jumper];
+}
+- (void)bgScheduleOximeterQuietPeriod:(dispatch_block_t)completion {
+    if (self.oximeterReadings) self.oximeterQuietCompletion = completion;
+    else [super bgScheduleOximeterQuietPeriod:completion];
 }
 - (void)bgAfterManagerStateSettles:(void (^)(void))completion { self.settledState = completion; }
 - (NSDate *)bgHeartRateNotificationTime { return self.heartRateNotificationTime ?: NSDate.date; }
@@ -1469,7 +1481,7 @@ static void testThermometerFirstReading(void) {
     [plugin prepare:@{} store:MemoryStore.new central:manager];
     plugin.temperatureReadings = NSMutableArray.array;
     MemoryStore *temperatureStore = MemoryStore.new;
-    [plugin setValue:temperatureStore forKey:@"bgThermometerStore"];
+    [plugin setValue:temperatureStore forKeyPath:@"bgThermometer.store"];
     NSDictionary *options = @{@"deviceId":thermometer.identifier.UUIDString, @"patientId":@"patient", @"url":@"https://example.invalid/readings",
         @"session":@{@"accountId":@"patient", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 3600)},
         @"headers":@{@"X-Auth-Token":@"first-token"}, @"source":@"mobile", @"device":@"jumper", @"readingType":@"temperature"};
@@ -1542,13 +1554,13 @@ static void testThermometerRestoration(void) {
         @"headers":@{@"X-Auth-Token":@"same-token"},
         @"source":@"mobile", @"device":@"jumper", @"readingType":@"temperature"};
     temperatureStore.state = @{@"configuration":options, @"serial":@"jtm112233445566"};
-    [plugin setValue:temperatureStore forKey:@"bgThermometerStore"];
-    [plugin setValue:options forKey:@"bgThermometerOptions"];
-    [plugin setValue:thermometer.identifier forKey:@"bgThermometerID"];
-    [plugin setValue:temperatureStore.state[@"serial"] forKey:@"bgThermometerSerial"];
+    [plugin setValue:temperatureStore forKeyPath:@"bgThermometer.store"];
+    [plugin setValue:options forKeyPath:@"bgThermometer.options"];
+    [plugin setValue:thermometer.identifier forKeyPath:@"bgThermometer.identifier"];
+    [plugin setValue:temperatureStore.state[@"serial"] forKeyPath:@"bgThermometer.serial"];
     UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
     [plugin centralManager:(id)manager willRestoreState:@{CBCentralManagerRestoredStatePeripheralsKey:@[watch, thermometer]}];
-    check([plugin valueForKey:@"bgThermometerMeasurement"] == notify && [plugin valueForKey:@"bgPeripheral"] == watch,
+    check([plugin valueForKeyPath:@"bgThermometer.measurement"] == notify && [plugin valueForKey:@"bgPeripheral"] == watch,
         @"Independent legacy thermometer and watch subscriptions restore on the shared central");
     const uint8_t packet[] = {0xaa, 0x22, 0x0e, 0x24, 0xfe};
     notify.value = [NSData dataWithBytes:packet length:sizeof(packet)];
@@ -1569,6 +1581,65 @@ static void testThermometerRestoration(void) {
     check(!temperatureStore.state && plugin.temperatureReadings.count == 1 &&
         [plugin valueForKey:@"bgPeripheral"] == watch && [plugin.bgStatus[@"ownsBluetooth"] boolValue],
         @"Revoking the thermometer drops late readings and keeps the active watch connection");
+}
+
+static void testOximeterStream(void) {
+    TestPlugin *plugin = TestPlugin.new;
+    FakeCentral *manager = central();
+    FakePeripheral *oximeter = FakePeripheral.new;
+    oximeter.identifier = NSUUID.UUID;
+    FakeService *service = FakeService.new;
+    service.UUID = [CBUUID UUIDWithString:@"cdeacb80-5235-4c07-8846-93a37ee6b86d"];
+    FakeCharacteristic *notify = FakeCharacteristic.new;
+    notify.UUID = [CBUUID UUIDWithString:@"cdeacb81-5235-4c07-8846-93a37ee6b86d"];
+    notify.properties = CBCharacteristicPropertyNotify;
+    service.characteristics = @[notify];
+    oximeter.services = @[service];
+    [plugin prepare:@{} store:MemoryStore.new central:manager];
+    plugin.oximeterReadings = NSMutableArray.array;
+    MemoryStore *store = MemoryStore.new;
+    [plugin setValue:store forKeyPath:@"bgOximeter.store"];
+    NSDictionary *options = @{@"deviceId":oximeter.identifier.UUIDString, @"patientId":@"patient", @"url":@"https://example.invalid/readings",
+        @"session":@{@"accountId":@"patient", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 3600)},
+        @"headers":@{@"X-Auth-Token":@"test-token"}, @"source":@"mobile", @"device":@"jumper", @"readingType":@"blood-oxygen"};
+    UIApplication.sharedApplication.applicationState = UIApplicationStateActive;
+    [plugin backgroundSetJumperOximeter:stepsCommand(options)];
+    UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
+    [plugin bgEnterBackground];
+    check(manager.scanServices.count == 1 && [manager.scanServices containsObject:service.UUID],
+        @"Oximeter-only monitoring scans its advertised service");
+    const uint8_t serialBytes[] = {0x11, 0x22, 0x33, 0x44, 0xab, 0xcd, 0x99};
+    NSDictionary *advertisement = @{CBAdvertisementDataManufacturerDataKey:[NSData dataWithBytes:serialBytes length:sizeof(serialBytes)]};
+    [plugin centralManager:(id)manager didDiscoverPeripheral:(id)oximeter advertisementData:advertisement RSSI:@-50];
+    check([store.state[@"serial"] isEqual:@"jpo11223344abcd"] && manager.connects == 1 && !manager.scanning,
+        @"The authorized advertisement provides the established oximeter serial");
+    oximeter.state = CBPeripheralStateConnected;
+    [plugin centralManager:(id)manager didConnectPeripheral:(id)oximeter];
+    notify.notifying = YES;
+    [plugin peripheral:(id)oximeter didUpdateNotificationStateForCharacteristic:(id)notify error:nil];
+    check(oximeter.subscriptions == 1 && !oximeter.lastRead, @"The oximeter subscribes directly to the reading stream");
+    const uint8_t first[] = {0x81, 80, 96, 0};
+    notify.value = [NSData dataWithBytes:first length:sizeof(first)];
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    dispatch_block_t firstCheck = plugin.oximeterQuietCompletion;
+    check(firstCheck != nil && plugin.watchDiagnostics.count == 2 &&
+        [plugin.watchDiagnostics.lastObject[@"message"][@"body"] isEqual:@"Your reading will be uploaded after you remove your finger from the pulse oximeter."],
+        @"The first sample schedules the quiet check and posts the instructions");
+    const uint8_t last[] = {0x81, 83, 98, 0};
+    notify.value = [NSData dataWithBytes:last length:sizeof(last)];
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.oximeterQuietCompletion != firstCheck && !plugin.oximeterReadings.count && plugin.watchDiagnostics.count == 2,
+        @"The next sample rearms the timer without posting or uploading");
+    plugin.oximeterQuietCompletion();
+    check(plugin.oximeterReadings.count == 1 && [plugin.oximeterReadings.firstObject[@"value"] isEqual:@[@98, @83]],
+        @"The end of the quiet period uploads only the last valid pair");
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    dispatch_block_t interrupted = plugin.oximeterQuietCompletion;
+    oximeter.state = CBPeripheralStateDisconnected;
+    [plugin centralManager:(id)manager didDisconnectPeripheral:(id)oximeter error:nil];
+    interrupted();
+    check(plugin.oximeterReadings.count == 1, @"A stale callback after disconnect cannot upload a partial stream");
+    plugin.oximeterQuietCompletion = nil;
 }
 
 static void testGlucoseConnectionNotifications(void) {
@@ -1887,6 +1958,7 @@ int main(void) {
         testBackgroundGlucoseClockAndCredentials();
         testThermometerFirstReading();
         testThermometerRestoration();
+        testOximeterStream();
         printf("Native restoration/ownership and BP/PO/steps history passed (%lu checks), using mocked UIKit/Bluetooth/HTTP/Keychain.\n", (unsigned long)checks);
     }
 }

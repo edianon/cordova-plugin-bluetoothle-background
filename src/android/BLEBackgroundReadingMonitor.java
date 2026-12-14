@@ -29,10 +29,27 @@ import org.json.JSONObject;
 
 /** One live-reading peripheral owned by the connected-device service. BLE state stays on the main loop. */
 final class BLEBackgroundReadingMonitor {
-    enum Kind { GLUCOSE, THERMOMETER }
+    enum Kind {
+        GLUCOSE("glucose", "Glucose", "Glucose meter", "empecs-glucose", "glucoseBlocked", 0x424c70),
+        THERMOMETER("temperature", "Temperature", "Thermometer", "jumper-thermometer", "thermometerBlocked", 0x424c72),
+        OXIMETER("oximeter", "Blood oxygen", "Pulse oximeter", "jumper-oximeter", "oximeterBlocked", 0x424c74);
+
+        final String eventPrefix, readingName, deviceName, record, blockedKey;
+        final int notificationId;
+
+        Kind(String eventPrefix, String readingName, String deviceName, String record, String blockedKey, int notificationId) {
+            this.eventPrefix = eventPrefix;
+            this.readingName = readingName;
+            this.deviceName = deviceName;
+            this.record = record;
+            this.blockedKey = blockedKey;
+            this.notificationId = notificationId;
+        }
+    }
     interface Host {
         void event(String name, JSONObject details);
         void notification(boolean diagnostic, String title, String message);
+        void oximeterStarted();
         void connectionNotification(boolean connected);
         void revoked();
     }
@@ -52,6 +69,7 @@ final class BLEBackgroundReadingMonitor {
     private final Handler main;
     private final Host host;
     private final PowerManager.WakeLock wakeLock;
+    private final PowerManager.WakeLock oximeterWakeLock;
     private final Executor cancellations;
     private final ThreadPoolExecutor network = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4));
     private final Set<Upload> uploads = new HashSet<>();
@@ -62,6 +80,8 @@ final class BLEBackgroundReadingMonitor {
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic measurement, identity, clock;
     private String serial;
+    private JSONObject oximeterCandidate;
+    private final Runnable oximeterQuietPeriod = this::finishOximeterReading;
 
     private static final class ReceivedPacket {
         final byte[] bytes;
@@ -73,6 +93,11 @@ final class BLEBackgroundReadingMonitor {
     BLEBackgroundReadingMonitor(Kind kind, Context context, Handler main, Host host, PowerManager.WakeLock wakeLock, Executor cancellations) {
         this.kind = kind;
         this.context = context; this.main = main; this.host = host; this.wakeLock = wakeLock; this.cancellations = cancellations;
+        if (kind == Kind.OXIMETER) {
+            PowerManager power = context.getSystemService(PowerManager.class);
+            oximeterWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, context.getPackageName() + ":OximeterReading");
+            oximeterWakeLock.setReferenceCounted(false);
+        } else oximeterWakeLock = null;
     }
 
     static JSONObject valid(JSONObject options) {
@@ -113,6 +138,7 @@ final class BLEBackgroundReadingMonitor {
         if (options != null && next != null && options.toString().equals(next.toString())) return;
         options = next;
         generation++;
+        cancelOximeterReading();
         for (Upload job : uploads) job.cancel();
         uploads.clear();
         if (next == null) suspend();
@@ -153,6 +179,7 @@ final class BLEBackgroundReadingMonitor {
     }
 
     private boolean close() {
+        cancelOximeterReading();
         if (gatt != null) {
             try { gatt.disconnect(); } catch (RuntimeException ignored) { }
             try { gatt.close(); } catch (RuntimeException error) { event("teardown_failed"); return false; }
@@ -210,8 +237,9 @@ final class BLEBackgroundReadingMonitor {
             if (!current(connection) || descriptor.getCharacteristic() != measurement || !CCCD.equals(descriptor.getUuid())) return;
             if (status != BluetoothGatt.GATT_SUCCESS) { disconnected(); return; }
             event("notifications_enabled");
-            if (kind == Kind.THERMOMETER) {
-                serial = "jtm" + options.optString("deviceId").replace(":", "").toLowerCase(Locale.ROOT);
+            if (kind != Kind.GLUCOSE) {
+                String prefix = kind == Kind.THERMOMETER ? "jtm" : "jpo";
+                serial = prefix + options.optString("deviceId").replace(":", "").toLowerCase(Locale.ROOT);
                 uploadPending();
             } else gattOperation(connection, () -> connection.readCharacteristic(identity));
         }); }
@@ -240,11 +268,13 @@ final class BLEBackgroundReadingMonitor {
     }
 
     private boolean prepareConnection(BluetoothGatt connection) {
-        if (kind == Kind.THERMOMETER) {
-            BluetoothGattService service = connection.getService(JUMPER_SERVICE);
-            if (service != null) measurement = service.getCharacteristic(JUMPER_MEASUREMENT);
+        if (kind != Kind.GLUCOSE) {
+            if (kind == Kind.THERMOMETER) {
+                BluetoothGattService service = connection.getService(JUMPER_SERVICE);
+                if (service != null) measurement = service.getCharacteristic(JUMPER_MEASUREMENT);
+            }
             if (measurement == null) {
-                service = connection.getService(JUMPER_LEGACY_SERVICE);
+                BluetoothGattService service = connection.getService(JUMPER_LEGACY_SERVICE);
                 if (service != null) measurement = service.getCharacteristic(JUMPER_LEGACY_MEASUREMENT);
             }
             return measurement != null && subscribe(connection);
@@ -297,34 +327,74 @@ final class BLEBackgroundReadingMonitor {
     }); }
 
     private void uploadPending() {
-        for (ReceivedPacket packet : pending) upload(packet);
+        for (ReceivedPacket packet : pending) process(packet);
         pending.clear();
     }
 
     private void receive(BluetoothGatt connection, BluetoothGattCharacteristic characteristic, byte[] bytes) {
         if (kind == Kind.GLUCOSE && (bytes.length < 15 || bytes[1] != 0)) return;
         if (kind == Kind.THERMOMETER && bytes.length != 5) return;
+        if (kind == Kind.OXIMETER && (bytes.length < 3 || (bytes[0] & 255) != 0x81)) return;
         ReceivedPacket packet = new ReceivedPacket(bytes);
         main.post(() -> {
             if (!current(connection) || characteristic != measurement) return;
-            if (serial != null) upload(packet);
+            if (serial != null) process(packet);
             else if (pending.size() < 4) pending.add(packet);
         });
     }
 
-    private String eventName(String name) { return (kind == Kind.GLUCOSE ? "glucose_" : "temperature_") + name; }
+    private String eventName(String name) { return kind.eventPrefix + "_" + name; }
     private void event(String name) { host.event(eventName(name), new JSONObject()); }
 
-    private void upload(ReceivedPacket packet) {
+    private void process(ReceivedPacket packet) {
         try {
-            JSONObject reading;
-            if (kind == Kind.THERMOMETER) reading = BLEBackgroundTemperature.reading(packet.bytes, serial, options, packet.time, packet.zone);
-            else reading = BLEBackgroundGlucose.reading(packet.bytes, serial, options, packet.zone);
-            if (reading == null) return;
+            switch (kind) {
+                case GLUCOSE:
+                    upload(BLEBackgroundGlucose.reading(packet.bytes, serial, options, packet.zone));
+                    break;
+                case THERMOMETER:
+                    upload(BLEBackgroundTemperature.reading(packet.bytes, serial, options, packet.time, packet.zone));
+                    break;
+                case OXIMETER:
+                    updateOximeterReading(BLEBackgroundOximeter.reading(packet.bytes, serial, options, packet.time, packet.zone));
+                    break;
+            }
+        } catch (Exception error) { event("upload_failed"); }
+    }
+
+    private void updateOximeterReading(JSONObject reading) {
+        if (reading == null) return;
+        if (oximeterCandidate == null) {
+            event("reading_started");
+            if (options.optBoolean("notifyStarted", true)) host.oximeterStarted();
+        }
+        oximeterCandidate = reading;
+        oximeterWakeLock.acquire(5000);
+        main.removeCallbacks(oximeterQuietPeriod);
+        main.postDelayed(oximeterQuietPeriod, 2000);
+    }
+
+    private void finishOximeterReading() {
+        JSONObject reading = oximeterCandidate;
+        cancelOximeterReading();
+        if (running && authorized()) upload(reading);
+    }
+
+    private void cancelOximeterReading() {
+        if (oximeterCandidate == null) return;
+        oximeterCandidate = null;
+        main.removeCallbacks(oximeterQuietPeriod);
+        if (oximeterWakeLock.isHeld()) oximeterWakeLock.release();
+    }
+
+    private void upload(JSONObject reading) {
+        if (reading == null) return;
+        try {
             event("received");
             if (options.optBoolean("notifyReceived")) {
-                if (kind == Kind.THERMOMETER) host.notification(true, "Temperature reading received", "The thermometer sent a live reading.");
-                else host.notification(true, "Glucose reading received", "EMPECS sent a live reading.");
+                String message = "The " + kind.deviceName.toLowerCase(Locale.ROOT) + " sent a live reading.";
+                if (kind == Kind.GLUCOSE) message = "EMPECS sent a live reading.";
+                host.notification(true, kind.readingName + " reading received", message);
             }
             if (uploads.size() >= 4) { event("upload_busy"); return; }
             byte[] body = new JSONObject().put("readings", new JSONArray().put(reading)).toString().getBytes(StandardCharsets.UTF_8);
@@ -378,8 +448,8 @@ final class BLEBackgroundReadingMonitor {
                 result == BLEBackgroundGlucose.Delivery.SAVED ? "uploaded" : "upload_failed";
             host.event(eventName(name), BLEBackgroundProtocol.object("status", status));
             if (result == BLEBackgroundGlucose.Delivery.SAVED && configuration.optBoolean("notifyUpload")) {
-                if (kind == Kind.THERMOMETER) host.notification(false, "Temperature reading uploaded", "A new temperature reading has been uploaded.");
-                else host.notification(false, "Glucose reading uploaded", "A new glucose reading has been uploaded.");
+                host.notification(false, kind.readingName + " reading uploaded",
+                    "A new " + kind.readingName.toLowerCase(Locale.ROOT) + " reading has been uploaded.");
             }
             if (result == BLEBackgroundGlucose.Delivery.FAILED && (status == 401 || status == 403)) revoke();
         }

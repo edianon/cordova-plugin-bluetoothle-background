@@ -22,7 +22,7 @@ function run(command, args) {
 }
 try {
     run('javac', ['-Xlint:all', '-Werror', '-cp', json, '-d', directory,
-        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Steps', 'Recovery', 'Glucose', 'Temperature'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java', 'test/android/GlucoseTests.java']);
+        ...['Protocol', 'Reporting', 'Ownership', 'History', 'Steps', 'Recovery', 'Glucose', 'Temperature', 'Oximeter'].map(name => 'src/android/BLEBackground' + name + '.java'), 'test/android/BackgroundTests.java', 'test/android/RecoveryHistoryTests.java', 'test/android/GlucoseTests.java']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.BackgroundTests']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.RecoveryHistoryTests']);
     run('java', ['-ea', '-cp', directory + path.delimiter + json, 'com.hme.bluetoothle.background.GlucoseTests']);

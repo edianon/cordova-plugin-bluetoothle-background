@@ -12,6 +12,7 @@ module.exports = {
     private static final List<Work> tasks=new java.util.concurrent.CopyOnWriteArrayList<>(); private static long time;
     public Handler(Looper looper){} public boolean post(Runnable work){return postDelayed(work,0);}
     public boolean postDelayed(Runnable work,long delay){tasks.add(new Work(time+delay,work));return true;}
+    public void removeCallbacks(Runnable work){tasks.removeIf(task->task.work==work);}
     public void removeCallbacksAndMessages(Object token){tasks.clear();}
     public static void idle(){ int turns=0; while(true){Work next=null; for(Work task:tasks) if(task.at<=time && (next==null || task.at<next.at)) next=task;
         if(next==null)return; if(++turns>10000)throw new AssertionError("timer loop"); tasks.remove(next);next.work.run();} }
@@ -92,12 +93,21 @@ module.exports = {
 `,
 'com/hme/bluetoothle/background/BLEBackgroundStore.java': `package com.hme.bluetoothle.background; import android.content.Context;
     public final class BLEBackgroundStore { public static BLEBackgroundRecovery current; public static BLEBackgroundRecovery recovery(Context context) throws Exception {return current;}
-    public static org.json.JSONObject glucoseOptions, thermometerOptions;
+    public static org.json.JSONObject glucoseOptions, thermometerOptions, oximeterOptions;
     public static org.json.JSONObject reading(Context context,BLEBackgroundReadingMonitor.Kind kind){
-        return BLEBackgroundReadingMonitor.valid(kind==BLEBackgroundReadingMonitor.Kind.GLUCOSE ? glucoseOptions : thermometerOptions);
+        switch(kind) {
+            case GLUCOSE: return BLEBackgroundReadingMonitor.valid(glucoseOptions);
+            case THERMOMETER: return BLEBackgroundReadingMonitor.valid(thermometerOptions);
+            case OXIMETER: return BLEBackgroundReadingMonitor.valid(oximeterOptions);
+        }
+        throw new AssertionError(kind);
     }
     public static void saveReading(Context context,BLEBackgroundReadingMonitor.Kind kind,org.json.JSONObject options){
-        if(kind==BLEBackgroundReadingMonitor.Kind.GLUCOSE) glucoseOptions=options; else thermometerOptions=options;
+        switch(kind) {
+            case GLUCOSE: glucoseOptions=options; break;
+            case THERMOMETER: thermometerOptions=options; break;
+            case OXIMETER: oximeterOptions=options; break;
+        }
     } }
 `
 };

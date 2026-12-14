@@ -2,9 +2,9 @@
 
 A native iOS and Android companion for **`cordova-plugin-bluetoothle` 6.7.4**. It handles configured BLE notifications, acknowledgements and HTTP reporting while the app is backgrounded. Foreground BLE continues through the original plugin. iOS reuses its Bluetooth manager; Android retires the parent's GATT clients before the foreground service opens its exclusive GATT client.
 
-The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. Independent opt-in EMPECS glucose and Jumper thermometer monitors send live readings to host-prepared endpoints. The host supplies API destinations, authentication, and reading metadata.
+The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. Independent opt-in EMPECS glucose, Jumper thermometer, and Jumper pulse oximeter monitors send live readings to host-prepared endpoints. The host supplies API destinations, authentication, and reading metadata.
 
-Current version: **0.6.0 (unpublished)**. Native glucose and temperature decoder tests are included; physical meter behavior and host app integration still need validation before release.
+Current version: **0.7.0 (unpublished)**. Native live-reading decoder tests are included; physical device behavior and host app integration still need validation before release.
 
 ## iOS native recovery (0.3.0)
 
@@ -313,6 +313,32 @@ On iOS the native monitor scans for the configured peripheral using the Jumper s
 
 Use `syncJumperThermometerCredential(currentToken)` on login/credential refresh and `setJumperThermometer()` to clear the configuration. Connection, receipt, and upload alerts use the same options as EMPECS and are configured independently. The thermometer uses the same BLE owner and has its own session configuration and GATT connection.
 
+## Jumper background pulse oximetry
+
+Configure it while the app is visible and foreground Bluetooth ownership is released. It accepts the same HTTPS endpoint, session, headers, patient and reading metadata, and common notification settings as `setJumperThermometer()`:
+
+```ts
+await background.setJumperOximeter({
+    deviceId: selectedOximeter.id, // iOS: peripheral UUID; Android: Bluetooth address
+    session,
+    patientId,
+    url: preparedOximeterURL,
+    headers: preparedHeaders, // Includes x-auth-token
+    device: apiDeviceId,
+    readingType: oxygenReadingTypeId,
+    source: apiSourceId,
+    notifyUpload: true,
+    notifyReceived: false,
+    notifyStarted: true // Optional; defaults to true
+});
+```
+
+The authorized iOS peripheral's manufacturer data or the selected Android Bluetooth address supplies the `jpo` serial. The monitor uses the Jumper service `CDEACB80-5235-4C07-8846-93A37EE6B86D` and characteristic `CDEACB81-5235-4C07-8846-93A37EE6B86D`.
+
+The monitor accepts valid `0x81` samples, retains the latest SpO₂/pulse-rate pair, and posts it after two seconds without another valid sample. A disconnect during that quiet period discards the pending reading. The payload uses `readingValue: { spo2, pulseRate }` and `value: [spo2, pulseRate]`, timestamped at receipt with the phone's time zone. There is no oximeter history reader.
+
+`notifyStarted` controls the finger-removal prompt on the first valid sample and defaults to `true`. `notifyReceived` controls the alert for the finalized reading; `notifyUpload` controls the alert after a successful upload. `syncJumperOximeterCredential(currentToken)` validates restored credentials; `setJumperOximeter()` clears the configuration.
+
 ## Simple TypeScript usage
 
 After the platform/device-ready event and the existing plugin's Bluetooth initialization:
@@ -493,6 +519,13 @@ To publish on GitHub, put this directory's contents in your chosen repository, i
 
 
 ## Versions
+
+### v0.7.0 — Jumper pulse oximetry (unpublished)
+
+- Add opt-in iOS and Android background monitoring for the Jumper pulse oximeter's live SpO₂ and pulse-rate stream.
+- Identify the sensor from iOS manufacturer data or the configured Android Bluetooth address, then upload the latest valid sample after a two-second quiet period.
+- Add independent secure configuration, credential synchronization, restoration and configurable start/receipt/upload notifications.
+- Add native decoder and service/recovery coverage. No npm publication has been performed.
 
 ### v0.6.0 — Jumper thermometer monitoring (unpublished)
 

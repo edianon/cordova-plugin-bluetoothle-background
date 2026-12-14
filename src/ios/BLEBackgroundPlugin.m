@@ -1,6 +1,7 @@
 #import "BLEBackgroundPlugin.h"
 #import "BLEBackgroundGlucose.h"
 #import "BLEBackgroundTemperature.h"
+#import "BLEBackgroundOximeter.h"
 #import "BLEBackgroundBPHistory.h"
 #import "BLEBackgroundPOHistory.h"
 #import "BLEBackgroundSteps.h"
@@ -27,6 +28,24 @@ typedef NS_OPTIONS(NSUInteger, BLEHistoryKind) {
     BLEHistoryHeartRate = 1 << 3
 };
 
+@interface BLEBackgroundJumper : NSObject
+@property(nonatomic) BOOL oximeter;
+@property(nonatomic) BLEBackgroundStore *store;
+@property(nonatomic) NSDictionary *options;
+@property(nonatomic) NSUUID *identifier;
+@property(nonatomic, copy) NSString *serial;
+@property(nonatomic) CBPeripheral *peripheral;
+@property(nonatomic) CBCharacteristic *measurement;
+@property(nonatomic) BOOL connected;
+@property(nonatomic) BOOL discovering;
+@property(nonatomic) NSUInteger servicesPending;
+@property(nonatomic) BOOL subscribing;
+@property(nonatomic) NSUInteger connectionRevision;
+@property(nonatomic) NSMutableSet<NSURLSessionTask *> *requests;
+@end
+@implementation BLEBackgroundJumper
+@end
+
 @interface BLEBackgroundPlugin () <NSURLSessionTaskDelegate>
 @property(nonatomic) BOOL bgInitialized;
 @property(nonatomic) BLEBackgroundStore *bgStore;
@@ -48,19 +67,14 @@ typedef NS_OPTIONS(NSUInteger, BLEHistoryKind) {
 @property(nonatomic) BOOL bgGlucoseSubscribing;
 @property(nonatomic) NSMutableArray<NSData *> *bgGlucosePending;
 @property(nonatomic) NSMutableSet<NSURLSessionTask *> *bgGlucoseRequests;
-@property(nonatomic) BLEBackgroundStore *bgThermometerStore;
-@property(nonatomic) NSDictionary *bgThermometerOptions;
-@property(nonatomic) NSUUID *bgThermometerID;
-@property(nonatomic, copy) NSString *bgThermometerSerial;
-@property(nonatomic) BOOL bgThermometerScanning;
-@property(nonatomic) CBPeripheral *bgThermometerPeripheral;
-@property(nonatomic) CBCharacteristic *bgThermometerMeasurement;
-@property(nonatomic) BOOL bgThermometerConnected;
-@property(nonatomic) BOOL bgThermometerDiscovering;
-@property(nonatomic) NSUInteger bgThermometerServicesPending;
-@property(nonatomic) BOOL bgThermometerSubscribing;
-@property(nonatomic) NSUInteger bgThermometerRevision;
-@property(nonatomic) NSMutableSet<NSURLSessionTask *> *bgThermometerRequests;
+@property(nonatomic) BLEBackgroundJumper *bgThermometer;
+@property(nonatomic) BLEBackgroundJumper *bgOximeter;
+@property(nonatomic) BOOL bgJumperScanning;
+@property(nonatomic) NSDictionary *bgOximeterCandidate;
+@property(nonatomic, copy) dispatch_block_t bgOximeterQuietCheck;
+@property(nonatomic) BOOL bgOximeterStreamStarted;
+@property(nonatomic) UIBackgroundTaskIdentifier bgOximeterTask;
+@property(nonatomic) NSUInteger bgOximeterTaskRevision;
 @property(nonatomic) BOOL bgWatchFailed;
 @property(nonatomic) NSMutableDictionary *bgSaved;
 @property(nonatomic) BOOL bgRestored;
@@ -231,15 +245,18 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     BOOL recover = plugin.bgArmed && plugin.bgProtocol &&
         [BLEBackgroundStore canRestore:plugin.bgSaved now:NSDate.date.timeIntervalSince1970];
     BOOL recoverGlucose = [plugin bgGlucoseValid];
-    BOOL recoverThermometer = [plugin bgThermometerValid];
+    BOOL recoverThermometer = [plugin bgJumperValid:plugin.bgThermometer];
+    BOOL recoverOximeter = [plugin bgJumperValid:plugin.bgOximeter];
+    BOOL recoverReading = recoverGlucose || recoverThermometer || recoverOximeter;
     [plugin bgRecord:@"native_startup" details:@{@"legacyBluetoothHint":@(legacyHint),
         @"recoveryEnabled":@(recover), @"glucoseRecoveryEnabled":@(recoverGlucose),
-        @"thermometerRecoveryEnabled":@(recoverThermometer), @"processId":@(NSProcessInfo.processInfo.processIdentifier)}];
+        @"thermometerRecoveryEnabled":@(recoverThermometer), @"oximeterRecoveryEnabled":@(recoverOximeter),
+        @"processId":@(NSProcessInfo.processInfo.processIdentifier)}];
     // Scene-based apps receive nil launch options. Recreate the SAME central
     // from valid saved intent on every launch, before any WebView is required.
     // Disarmed/pending accessory migration must not initialize a global manager.
-    if (plugin.bgAccessorySetup || (!recover && !recoverGlucose && !recoverThermometer && !legacyHint)) return;
-    plugin.bgRecoveringAtLaunch = (recover || recoverGlucose || recoverThermometer) &&
+    if (plugin.bgAccessorySetup || (!recover && !recoverReading && !legacyHint)) return;
+    plugin.bgRecoveringAtLaunch = (recover || recoverReading) &&
         UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
     if (plugin.bgRecoveringAtLaunch) {
         plugin.bgOwnsBluetooth = YES;
@@ -266,18 +283,13 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     [super pluginInitialize];
     self.bgStore = [BLEBackgroundStore new];
     self.bgGlucoseStore = [[BLEBackgroundStore alloc] initWithRecord:@"empecs-glucose-v1"];
-    self.bgThermometerStore = [[BLEBackgroundStore alloc] initWithRecord:@"jumper-thermometer-v1"];
+    [self bgPrepareJumpers];
     self.bgGlucosePending = [NSMutableArray array];
     self.bgGlucoseRequests = [NSMutableSet set];
-    self.bgThermometerRequests = [NSMutableSet set];
     if (BGStateRestorationEnabled()) {
         NSDictionary *glucose = [self.bgGlucoseStore load:nil][@"configuration"];
         if ([self bgValidReadingOptions:glucose]) [self bgInstallGlucoseOptions:glucose];
-        NSDictionary *thermometer = [self.bgThermometerStore load:nil];
-        if ([self bgValidReadingOptions:thermometer[@"configuration"]]) {
-            [self bgInstallThermometerOptions:thermometer[@"configuration"]];
-            if ([self bgValidThermometerSerial:thermometer[@"serial"]]) self.bgThermometerSerial = thermometer[@"serial"];
-        }
+        for (BLEBackgroundJumper *jumper in [self bgJumpers]) [self bgRestoreJumper:jumper];
     }
     NSError *recoveryError;
     self.bgSaved = [[self.bgStore load:&recoveryError] mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -645,7 +657,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     // is already receiving. Its stale startup/resume JS must not suspend SOS.
     // Explicit disable/logout may still disarm from any application state.
     if (![options[@"disarm"] boolValue] && self.bgRunning &&
-        (self.bgArmed || [self bgGlucoseValid] || [self bgThermometerValid]) &&
+        (self.bgArmed || [self bgHasLiveReading]) &&
         UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
         [self bgReply:command error:@"Wait for the foreground before suspending the native background monitor."]; return;
     }
@@ -781,7 +793,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     self.bgGlucoseOptions = nil;
     self.bgGlucoseID = nil;
     for (NSURLSessionTask *task in self.bgGlucoseRequests.copy) [task cancel];
-    if (self.bgRunning && (!self.bgArmed || self.bgWatchFailed) && ![self bgThermometerValid]) [self bgEnterForeground];
+    if (self.bgRunning && (!self.bgArmed || self.bgWatchFailed) && ![self bgHasLiveReading]) [self bgEnterForeground];
     else [self bgDisconnectGlucose];
     if (![self.bgGlucoseStore invalidate:nil]) [self bgRecord:@"glucose_recovery_clear_failed" details:@{}];
     else if (configured) [self bgRecord:@"glucose_configuration_cleared" details:@{}];
@@ -812,7 +824,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         [self bgReply:command error:@"Prepare EMPECS with valid credentials and Bluetooth ready in the foreground."]; return;
     }
     NSUUID *peripheralID = [[NSUUID alloc] initWithUUIDString:options[@"deviceId"]];
-    if ([self.bgDeviceID isEqual:peripheralID] || [self.bgThermometerID isEqual:peripheralID]) {
+    if ([self.bgDeviceID isEqual:peripheralID] || [self bgJumperForIdentifier:peripheralID]) {
         [self bgReply:command error:@"This peripheral already has another background configuration."]; return;
     }
     if ([self.bgGlucoseOptions isEqual:options]) { [self bgReply:command error:nil]; return; }
@@ -827,7 +839,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 }
 
 - (void)bgFailWatchConnection {
-    if (![self bgGlucoseValid] && ![self bgThermometerValid]) { [self bgEnterForeground]; return; }
+    if (![self bgHasLiveReading]) { [self bgEnterForeground]; return; }
     self.bgWatchFailed = YES;
     if (self.bgPeripheral) [centralManager cancelPeripheralConnection:self.bgPeripheral];
 }
@@ -999,18 +1011,24 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 - (void)bgUploadGlucosePacket:(NSData *)packet {
     NSDictionary *options = self.bgGlucoseOptions;
     NSDictionary *reading = BLEGlucoseReading(packet, self.bgGlucoseSerial, options, NSTimeZone.localTimeZone);
-    [self bgUploadLiveReading:reading thermometer:NO];
+    [self bgUploadLiveReading:reading jumper:nil];
 }
 
-- (void)bgUploadLiveReading:(NSDictionary *)reading thermometer:(BOOL)thermometer {
+- (void)bgUploadLiveReading:(NSDictionary *)reading jumper:(BLEBackgroundJumper *)jumper {
     if (!reading) return;
-    NSDictionary *options = thermometer ? self.bgThermometerOptions : self.bgGlucoseOptions;
-    NSMutableSet<NSURLSessionTask *> *requests = thermometer ? self.bgThermometerRequests : self.bgGlucoseRequests;
-    NSString *eventPrefix = thermometer ? @"temperature_" : @"glucose_";
+    NSDictionary *options = jumper ? jumper.options : self.bgGlucoseOptions;
+    NSMutableSet<NSURLSessionTask *> *requests = jumper ? jumper.requests : self.bgGlucoseRequests;
+    NSString *eventPrefix = [self bgReadingEventPrefix:jumper];
+    NSString *measurement = @"Glucose";
+    NSString *device = @"EMPECS";
+    if (jumper) {
+        measurement = jumper.oximeter ? @"Blood oxygen" : @"Temperature";
+        device = jumper.oximeter ? @"The pulse oximeter" : @"The thermometer";
+    }
     [self bgRecord:[eventPrefix stringByAppendingString:@"received"] details:@{}];
     if ([options[@"notifyReceived"] boolValue] && [self bgCanPostBackgroundNotification]) {
-        NSString *title = thermometer ? @"Temperature reading received" : @"Glucose reading received";
-        NSString *message = thermometer ? @"The thermometer sent a live reading." : @"EMPECS sent a live reading.";
+        NSString *title = [measurement stringByAppendingString:@" reading received"];
+        NSString *message = [device stringByAppendingString:@" sent a live reading."];
         [self bgPostLocalNotification:@{@"title":title, @"body":message} identifier:NSUUID.UUID.UUIDString];
     }
     if (requests.count >= 4) { [self bgRecord:[eventPrefix stringByAppendingString:@"upload_busy"] details:@{}]; return; }
@@ -1023,12 +1041,12 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [requests removeObject:task];
             if (allowance != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:allowance]; allowance = UIBackgroundTaskInvalid; }
-            if (thermometer ? self.bgThermometerOptions != options || ![self bgThermometerValid]
-                            : self.bgGlucoseOptions != options || ![self bgGlucoseValid]) return;
+            if (jumper ? jumper.options != options || ![self bgJumperValid:jumper]
+                       : self.bgGlucoseOptions != options || ![self bgGlucoseValid]) return;
             NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
             BLEGlucoseDelivery result = error ? BLEGlucoseDeliveryFailed : BLEGlucoseUploadResult(status, body);
             if (result == BLEGlucoseDeliveryFailed && (status == 401 || status == 403)) {
-                if (thermometer) [self bgClearThermometer]; else [self bgClearGlucose];
+                if (jumper) [self bgClearJumper:jumper]; else [self bgClearGlucose];
             }
             if (result == BLEGlucoseDeliveryFailed) {
                 [self bgRecord:[eventPrefix stringByAppendingString:@"upload_failed"]
@@ -1038,8 +1056,8 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
                 [self bgRecord:[eventPrefix stringByAppendingString:event] details:@{@"status":@(status)}];
             }
             if (result == BLEGlucoseDeliverySaved && [options[@"notifyUpload"] boolValue] && [self bgCanPostBackgroundNotification]) {
-                NSString *title = thermometer ? @"Temperature reading uploaded" : @"Glucose reading uploaded";
-                NSString *message = thermometer ? @"A new temperature reading has been uploaded." : @"A new glucose reading has been uploaded.";
+                NSString *title = [measurement stringByAppendingString:@" reading uploaded"];
+                NSString *message = [NSString stringWithFormat:@"A new %@ reading has been uploaded.", measurement.lowercaseString];
                 [self bgPostLocalNotification:@{@"title":title, @"body":message} identifier:NSUUID.UUID.UUIDString];
             }
         });
@@ -1052,223 +1070,354 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     [task resume];
 }
 
-- (BOOL)bgValidThermometerSerial:(NSString *)serial {
-    return [serial isKindOfClass:NSString.class] && serial.length == 15 &&
-        [serial rangeOfString:@"^jtm[0-9a-f]{12}$" options:NSRegularExpressionSearch].location != NSNotFound;
+- (void)bgPrepareJumpers {
+    self.bgThermometer = BLEBackgroundJumper.new;
+    self.bgThermometer.store = [[BLEBackgroundStore alloc] initWithRecord:@"jumper-thermometer-v1"];
+    self.bgThermometer.requests = NSMutableSet.set;
+    self.bgOximeter = BLEBackgroundJumper.new;
+    self.bgOximeter.oximeter = YES;
+    self.bgOximeter.store = [[BLEBackgroundStore alloc] initWithRecord:@"jumper-oximeter-v1"];
+    self.bgOximeter.requests = NSMutableSet.set;
+    self.bgOximeterTask = UIBackgroundTaskInvalid;
 }
 
-- (BOOL)bgThermometerValid {
-    return self.bgThermometerOptions && [self.bgThermometerOptions[@"session"][@"expiresAt"] doubleValue] > NSDate.date.timeIntervalSince1970;
+- (NSArray<BLEBackgroundJumper *> *)bgJumpers {
+    return self.bgThermometer ? @[self.bgThermometer, self.bgOximeter] : @[];
 }
 
-- (void)bgInstallThermometerOptions:(NSDictionary *)options {
-    self.bgThermometerOptions = options;
-    self.bgThermometerID = [[NSUUID alloc] initWithUUIDString:options[@"deviceId"]];
+- (BLEBackgroundJumper *)bgJumperForPeripheral:(CBPeripheral *)peripheral {
+    for (BLEBackgroundJumper *jumper in [self bgJumpers]) {
+        if (jumper.peripheral == peripheral) return jumper;
+    }
+    return nil;
+}
+
+- (BLEBackgroundJumper *)bgJumperForIdentifier:(NSUUID *)identifier {
+    for (BLEBackgroundJumper *jumper in [self bgJumpers]) {
+        if ([jumper.identifier isEqual:identifier]) return jumper;
+    }
+    return nil;
+}
+
+- (BOOL)bgJumperValid:(BLEBackgroundJumper *)jumper {
+    return jumper.options && [jumper.options[@"session"][@"expiresAt"] doubleValue] > NSDate.date.timeIntervalSince1970;
+}
+
+- (BOOL)bgHasLiveReading {
+    return [self bgGlucoseValid] || [self bgJumperValid:self.bgThermometer] || [self bgJumperValid:self.bgOximeter];
+}
+
+- (NSString *)bgReadingEventPrefix:(BLEBackgroundJumper *)jumper {
+    if (!jumper) return @"glucose_";
+    return jumper.oximeter ? @"oximeter_" : @"temperature_";
+}
+
+- (void)bgInstallJumperOptions:(NSDictionary *)options jumper:(BLEBackgroundJumper *)jumper {
+    jumper.options = options;
+    jumper.identifier = [[NSUUID alloc] initWithUUIDString:options[@"deviceId"]];
     NSTimeInterval remaining = [options[@"session"][@"expiresAt"] doubleValue] - NSDate.date.timeIntervalSince1970;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MIN(remaining, 86400) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (self.bgThermometerOptions != options) return;
-        if ([self bgThermometerValid]) [self bgInstallThermometerOptions:options];
-        else [self bgClearThermometer];
+        if (jumper.options != options) return;
+        if ([self bgJumperValid:jumper]) [self bgInstallJumperOptions:options jumper:jumper];
+        else [self bgClearJumper:jumper];
     });
 }
 
-- (void)bgClearThermometer {
-    [self bgStopThermometerScan];
-    self.bgThermometerOptions = nil;
-    self.bgThermometerID = nil;
-    self.bgThermometerSerial = nil;
-    for (NSURLSessionTask *task in self.bgThermometerRequests.copy) [task cancel];
-    if (self.bgRunning && (!self.bgArmed || self.bgWatchFailed) && ![self bgGlucoseValid]) [self bgEnterForeground];
-    else [self bgDisconnectThermometer];
-    if (![self.bgThermometerStore invalidate:nil]) [self bgRecord:@"temperature_recovery_clear_failed" details:@{}];
+- (void)bgRestoreJumper:(BLEBackgroundJumper *)jumper {
+    NSDictionary *record = [jumper.store load:nil];
+    if (![self bgValidReadingOptions:record[@"configuration"]]) return;
+    [self bgInstallJumperOptions:record[@"configuration"] jumper:jumper];
+    NSString *serial = record[@"serial"];
+    NSString *pattern = jumper.oximeter ? @"^jpo[0-9a-f]{12}$" : @"^jtm[0-9a-f]{12}$";
+    if ([serial isKindOfClass:NSString.class] && serial.length == 15 &&
+        [serial rangeOfString:pattern options:NSRegularExpressionSearch].location != NSNotFound) jumper.serial = serial;
+}
+
+- (void)bgClearJumper:(BLEBackgroundJumper *)jumper {
+    jumper.options = nil;
+    jumper.identifier = nil;
+    jumper.serial = nil;
+    if (jumper.oximeter) {
+        [self bgDiscardOximeterCandidate];
+        self.bgOximeterStreamStarted = NO;
+    }
+    for (NSURLSessionTask *task in jumper.requests.copy) [task cancel];
+    if (self.bgRunning && (!self.bgArmed || self.bgWatchFailed) && ![self bgHasLiveReading]) [self bgEnterForeground];
+    else {
+        [self bgDisconnectJumper:jumper];
+        [self bgUpdateJumperScan];
+    }
+    if (![jumper.store invalidate:nil]) [self bgRecord:[[self bgReadingEventPrefix:jumper] stringByAppendingString:@"recovery_clear_failed"] details:@{}];
 }
 
 - (void)backgroundSyncJumperThermometerCredential:(CDVInvokedUrlCommand *)command {
+    [self bgSyncJumperCredential:command jumper:self.bgThermometer];
+}
+
+- (void)backgroundSyncJumperOximeterCredential:(CDVInvokedUrlCommand *)command {
+    [self bgSyncJumperCredential:command jumper:self.bgOximeter];
+}
+
+- (void)bgSyncJumperCredential:(CDVInvokedUrlCommand *)command jumper:(BLEBackgroundJumper *)jumper {
     NSDictionary *input = [command argumentAtIndex:0 withDefault:@{} andClass:NSDictionary.class];
-    NSDictionary *options = self.bgThermometerOptions;
-    if (options && ![self bgReadingOptions:options matchToken:input[@"token"]]) [self bgClearThermometer];
+    if (jumper.options && ![self bgReadingOptions:jumper.options matchToken:input[@"token"]]) [self bgClearJumper:jumper];
     [self bgReply:command error:nil];
 }
 
 - (void)backgroundSetJumperThermometer:(CDVInvokedUrlCommand *)command {
+    [self bgSetJumper:command jumper:self.bgThermometer];
+}
+
+- (void)backgroundSetJumperOximeter:(CDVInvokedUrlCommand *)command {
+    [self bgSetJumper:command jumper:self.bgOximeter];
+}
+
+- (void)bgSetJumper:(CDVInvokedUrlCommand *)command jumper:(BLEBackgroundJumper *)jumper {
     NSDictionary *options = [command argumentAtIndex:0 withDefault:@{} andClass:NSDictionary.class];
-    if (!options.count) { [self bgClearThermometer]; [self bgReply:command error:nil]; return; }
+    if (!options.count) { [self bgClearJumper:jumper]; [self bgReply:command error:nil]; return; }
     if (![self bgAvailable] || UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
         self.bgOwnsBluetooth || centralManager.state != CBManagerStatePoweredOn || ![self bgValidReadingOptions:options]) {
-        [self bgReply:command error:@"Prepare the thermometer with valid credentials and Bluetooth ready in the foreground."]; return;
+        [self bgReply:command error:@"Prepare the accessory with valid credentials and Bluetooth ready in the foreground."]; return;
     }
     NSUUID *peripheralID = [[NSUUID alloc] initWithUUIDString:options[@"deviceId"]];
-    if ([self.bgDeviceID isEqual:peripheralID] || [self.bgGlucoseID isEqual:peripheralID]) {
+    BLEBackgroundJumper *existing = [self bgJumperForIdentifier:peripheralID];
+    if ([self.bgDeviceID isEqual:peripheralID] || [self.bgGlucoseID isEqual:peripheralID] || (existing && existing != jumper)) {
         [self bgReply:command error:@"This peripheral already has another background configuration."]; return;
     }
-    if ([self.bgThermometerOptions isEqual:options]) { [self bgReply:command error:nil]; return; }
+    if ([jumper.options isEqual:options]) { [self bgReply:command error:nil]; return; }
     NSString *serial = nil;
-    if ([self.bgThermometerID isEqual:peripheralID] &&
-        [self.bgThermometerOptions[@"session"][@"accountId"] isEqual:options[@"session"][@"accountId"]]) {
-        serial = self.bgThermometerSerial;
+    if ([jumper.identifier isEqual:peripheralID] && [jumper.options[@"session"][@"accountId"] isEqual:options[@"session"][@"accountId"]]) {
+        serial = jumper.serial;
     }
-    [self bgClearThermometer];
+    [self bgClearJumper:jumper];
     NSError *error;
-    if (![self bgSaveThermometerOptions:options serial:serial error:&error]) {
-        [self bgReply:command error:error.localizedDescription ?: @"Could not save background thermometer configuration."]; return;
+    if (![self bgSaveJumper:jumper options:options serial:serial error:&error]) {
+        [self bgReply:command error:error.localizedDescription ?: @"Could not save the Jumper background configuration."]; return;
     }
-    [self bgInstallThermometerOptions:options];
-    self.bgThermometerSerial = serial;
-    [self bgRecord:@"temperature_armed" details:@{}];
+    [self bgInstallJumperOptions:options jumper:jumper];
+    jumper.serial = serial;
+    [self bgRecord:[[self bgReadingEventPrefix:jumper] stringByAppendingString:@"armed"] details:@{}];
     [self bgReply:command error:nil];
 }
 
-- (BOOL)bgSaveThermometerOptions:(NSDictionary *)options serial:(NSString *)serial error:(NSError **)error {
+- (BOOL)bgSaveJumper:(BLEBackgroundJumper *)jumper options:(NSDictionary *)options serial:(NSString *)serial error:(NSError **)error {
     if (!BGStateRestorationEnabled()) return YES;
     NSMutableDictionary *record = [@{@"configuration":options} mutableCopy];
     record[@"serial"] = serial;
-    return [self.bgThermometerStore save:record error:error];
+    return [jumper.store save:record error:error];
 }
 
-- (void)bgStopThermometerScan {
-    if (!self.bgThermometerScanning) return;
-    self.bgThermometerScanning = NO;
+- (void)bgStopJumperScan {
+    if (!self.bgJumperScanning) return;
+    self.bgJumperScanning = NO;
     if (centralManager.state == CBManagerStatePoweredOn && centralManager.isScanning) [centralManager stopScan];
 }
 
-- (void)bgScanForThermometer {
-    if (self.bgThermometerScanning) return;
-    self.bgThermometerScanning = YES;
-    [centralManager scanForPeripheralsWithServices:@[[CBUUID UUIDWithString:BGJumperService],
-        [CBUUID UUIDWithString:BGJumperLegacyService]] options:nil];
-    [self bgRecord:@"temperature_scanning" details:@{}];
-}
-
-- (void)bgDiscoverThermometer:(CBPeripheral *)peripheral advertisement:(NSDictionary *)advertisement {
-    if (!self.bgThermometerScanning || !self.bgRunning || ![self bgThermometerValid] ||
-        ![peripheral.identifier isEqual:self.bgThermometerID]) return;
-    if (!self.bgThermometerSerial.length) {
-        NSString *serial = BLETemperatureSerial(advertisement[CBAdvertisementDataManufacturerDataKey]);
-        if (!serial) return;
-        self.bgThermometerSerial = serial;
-        if (![self bgSaveThermometerOptions:self.bgThermometerOptions serial:serial error:nil])
-            [self bgRecord:@"temperature_identity_save_failed" details:@{}];
-        [self bgRecord:@"temperature_identity_observed" details:@{}];
+- (void)bgUpdateJumperScan {
+    if (!self.bgRunning || self.bgDisconnecting.count || centralManager.state != CBManagerStatePoweredOn) return;
+    BOOL waitingForAdvertisement = NO;
+    for (BLEBackgroundJumper *jumper in [self bgJumpers]) {
+        if ([self bgJumperValid:jumper] && !jumper.peripheral) {
+            waitingForAdvertisement = YES;
+            break;
+        }
     }
-    [self bgStopThermometerScan];
-    self.bgThermometerPeripheral = peripheral;
-    peripheral.delegate = self;
-    [self bgConnectThermometer];
+    if (!waitingForAdvertisement) { [self bgStopJumperScan]; return; }
+    if (self.bgJumperScanning) return;
+    NSMutableArray *services = [NSMutableArray arrayWithObject:[CBUUID UUIDWithString:BGJumperLegacyService]];
+    if ([self bgJumperValid:self.bgThermometer]) [services addObject:[CBUUID UUIDWithString:BGJumperService]];
+    self.bgJumperScanning = YES;
+    [centralManager scanForPeripheralsWithServices:services options:nil];
 }
 
-- (void)bgUpdateThermometerConnection:(BOOL)connected {
-    if (self.bgThermometerConnected == connected) return;
-    self.bgThermometerConnected = connected;
-    if (!self.bgRunning || ![self bgThermometerValid]) return;
-    [self bgRecord:connected ? @"temperature_connected" : @"temperature_disconnected" details:@{}];
-    if ([self.bgThermometerOptions[@"notifyConnection"] isEqual:@NO] || ![self bgCanPostBackgroundNotification]) return;
-    NSString *title = connected ? @"Thermometer connected" : @"Thermometer disconnected";
-    NSString *body = connected ? @"The thermometer is connected over Bluetooth." : @"The thermometer’s Bluetooth connection ended.";
+- (void)bgDiscoverJumper:(CBPeripheral *)peripheral advertisement:(NSDictionary *)advertisement {
+    if (!self.bgJumperScanning || !self.bgRunning) return;
+    BLEBackgroundJumper *jumper = [self bgJumperForIdentifier:peripheral.identifier];
+    if (![self bgJumperValid:jumper] || jumper.peripheral) return;
+    if (!jumper.serial.length) {
+        NSData *manufacturerData = advertisement[CBAdvertisementDataManufacturerDataKey];
+        NSString *serial = jumper.oximeter ? BLEOximeterSerial(manufacturerData) : BLETemperatureSerial(manufacturerData);
+        if (!serial) return;
+        jumper.serial = serial;
+        NSString *eventPrefix = [self bgReadingEventPrefix:jumper];
+        if (![self bgSaveJumper:jumper options:jumper.options serial:serial error:nil])
+            [self bgRecord:[eventPrefix stringByAppendingString:@"identity_save_failed"] details:@{}];
+        [self bgRecord:[eventPrefix stringByAppendingString:@"identity_observed"] details:@{}];
+    }
+    jumper.peripheral = peripheral;
+    peripheral.delegate = self;
+    [self bgConnectJumpers];
+}
+
+- (void)bgUpdateJumperConnection:(BLEBackgroundJumper *)jumper connected:(BOOL)connected {
+    if (jumper.connected == connected) return;
+    jumper.connected = connected;
+    if (!self.bgRunning || ![self bgJumperValid:jumper]) return;
+    [self bgRecord:[[self bgReadingEventPrefix:jumper] stringByAppendingString:connected ? @"connected" : @"disconnected"] details:@{}];
+    if ([jumper.options[@"notifyConnection"] isEqual:@NO] || ![self bgCanPostBackgroundNotification]) return;
+    NSString *device = jumper.oximeter ? @"Pulse oximeter" : @"Thermometer";
+    NSString *title = [device stringByAppendingString:connected ? @" connected" : @" disconnected"];
+    NSString *action = connected ? @"is connected over Bluetooth." : @"disconnected from Bluetooth.";
+    NSString *body = [NSString stringWithFormat:@"The %@ %@", device.lowercaseString, action];
     [self bgPostLocalNotification:@{@"title":title, @"body":body} identifier:NSUUID.UUID.UUIDString];
 }
 
-- (void)bgResetThermometerConnection {
-    [self bgUpdateThermometerConnection:NO];
-    self.bgThermometerRevision++;
-    self.bgThermometerPeripheral = nil;
-    self.bgThermometerMeasurement = nil;
-    self.bgThermometerDiscovering = NO;
-    self.bgThermometerServicesPending = 0;
-    self.bgThermometerSubscribing = NO;
-}
-
-- (void)bgDisconnectThermometer {
-    CBPeripheral *peripheral = self.bgThermometerPeripheral;
-    if (!peripheral) return;
-    if (peripheral.state == CBPeripheralStateDisconnected) [self bgResetThermometerConnection];
-    else if (centralManager.state == CBManagerStatePoweredOn) [centralManager cancelPeripheralConnection:peripheral];
-    else { [self.bgRestoredToCancel addObject:peripheral]; [self bgResetThermometerConnection]; }
-}
-
-- (void)bgThermometerDisconnected {
-    [self bgResetThermometerConnection];
-    if (!self.bgRunning) {
-        if (!self.bgPeripheral && !self.bgGlucosePeripheral && !self.bgDisconnecting.count) [self bgFinishStop];
-        return;
+- (void)bgResetJumperConnection:(BLEBackgroundJumper *)jumper {
+    [self bgUpdateJumperConnection:jumper connected:NO];
+    jumper.connectionRevision++;
+    jumper.peripheral = nil;
+    jumper.measurement = nil;
+    jumper.discovering = NO;
+    jumper.servicesPending = 0;
+    jumper.subscribing = NO;
+    if (jumper.oximeter) {
+        [self bgDiscardOximeterCandidate];
+        self.bgOximeterStreamStarted = NO;
     }
-    if (![self bgThermometerValid]) return;
-    NSDictionary *options = self.bgThermometerOptions;
+}
+
+- (void)bgDisconnectJumper:(BLEBackgroundJumper *)jumper {
+    CBPeripheral *peripheral = jumper.peripheral;
+    if (!peripheral) return;
+    if (peripheral.state == CBPeripheralStateDisconnected) [self bgResetJumperConnection:jumper];
+    else if (centralManager.state == CBManagerStatePoweredOn) [centralManager cancelPeripheralConnection:peripheral];
+    else { [self.bgRestoredToCancel addObject:peripheral]; [self bgResetJumperConnection:jumper]; }
+}
+
+- (void)bgJumperDisconnected:(BLEBackgroundJumper *)jumper {
+    [self bgResetJumperConnection:jumper];
+    if (!self.bgRunning) { [self bgFinishStop]; return; }
+    if (![self bgJumperValid:jumper]) return;
+    NSDictionary *options = jumper.options;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self.bgThermometerOptions == options) [self bgConnectThermometer];
+        if (jumper.options == options) [self bgConnectJumpers];
     });
 }
 
-- (CBUUID *)bgThermometerMeasurementUUID:(CBService *)service {
-    if ([service.UUID isEqual:[CBUUID UUIDWithString:BGJumperService]]) return [CBUUID UUIDWithString:BGJumperMeasurement];
+- (CBUUID *)bgJumperMeasurementUUID:(CBService *)service jumper:(BLEBackgroundJumper *)jumper {
+    if (!jumper.oximeter && [service.UUID isEqual:[CBUUID UUIDWithString:BGJumperService]]) return [CBUUID UUIDWithString:BGJumperMeasurement];
     if ([service.UUID isEqual:[CBUUID UUIDWithString:BGJumperLegacyService]]) return [CBUUID UUIDWithString:BGJumperLegacyMeasurement];
     return nil;
 }
 
-- (void)bgBindThermometerMeasurement:(CBPeripheral *)peripheral {
-    for (CBService *service in peripheral.services) {
-        CBUUID *measurement = [self bgThermometerMeasurementUUID:service];
+- (void)bgBindJumperMeasurement:(BLEBackgroundJumper *)jumper {
+    for (CBService *service in jumper.peripheral.services) {
+        CBUUID *measurement = [self bgJumperMeasurementUUID:service jumper:jumper];
         for (CBCharacteristic *characteristic in service.characteristics) {
             if ([characteristic.UUID isEqual:measurement] &&
                 (characteristic.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate))) {
-                self.bgThermometerMeasurement = characteristic; return;
+                jumper.measurement = characteristic; return;
             }
         }
     }
 }
 
-- (void)bgEnableThermometerNotifications {
-    CBCharacteristic *characteristic = self.bgThermometerMeasurement;
-    if (!(characteristic.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate))) {
-        [self bgDisconnectThermometer]; return;
-    }
-    if (!characteristic.isNotifying && !self.bgThermometerSubscribing) {
-        self.bgThermometerSubscribing = YES;
-        [self.bgThermometerPeripheral setNotifyValue:YES forCharacteristic:characteristic];
+- (void)bgEnableJumperNotifications:(BLEBackgroundJumper *)jumper {
+    CBCharacteristic *characteristic = jumper.measurement;
+    if (!characteristic.isNotifying && !jumper.subscribing) {
+        jumper.subscribing = YES;
+        [jumper.peripheral setNotifyValue:YES forCharacteristic:characteristic];
     }
 }
 
-- (void)bgResumeThermometer:(CBPeripheral *)peripheral {
-    if (!self.bgRunning || ![self bgThermometerValid]) { [self bgDisconnectThermometer]; return; }
-    [self bgUpdateThermometerConnection:YES];
-    if (self.bgThermometerDiscovering) return;
-    self.bgThermometerDiscovering = YES;
-    [self bgBindThermometerMeasurement:peripheral];
-    if (self.bgThermometerMeasurement) [self bgEnableThermometerNotifications];
-    else [peripheral discoverServices:@[[CBUUID UUIDWithString:BGJumperService], [CBUUID UUIDWithString:BGJumperLegacyService]]];
-    NSUInteger revision = self.bgThermometerRevision;
+- (void)bgResumeJumper:(BLEBackgroundJumper *)jumper {
+    if (!self.bgRunning || ![self bgJumperValid:jumper]) { [self bgDisconnectJumper:jumper]; return; }
+    [self bgUpdateJumperConnection:jumper connected:YES];
+    if (jumper.discovering) return;
+    jumper.discovering = YES;
+    [self bgBindJumperMeasurement:jumper];
+    if (jumper.measurement) [self bgEnableJumperNotifications:jumper];
+    else {
+        NSMutableArray *services = [NSMutableArray arrayWithObject:[CBUUID UUIDWithString:BGJumperLegacyService]];
+        if (!jumper.oximeter) [services addObject:[CBUUID UUIDWithString:BGJumperService]];
+        [jumper.peripheral discoverServices:services];
+    }
+    NSUInteger revision = jumper.connectionRevision;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self.bgRunning && self.bgThermometerRevision == revision && !self.bgThermometerMeasurement.isNotifying)
-            [self bgDisconnectThermometer];
+        if (self.bgRunning && jumper.connectionRevision == revision && !jumper.measurement.isNotifying)
+            [self bgDisconnectJumper:jumper];
     });
 }
 
-- (void)bgConnectThermometer {
-    if (!self.bgRunning || ![self bgThermometerValid] || self.bgDisconnecting.count || centralManager.state != CBManagerStatePoweredOn) return;
-    if (!self.bgThermometerSerial.length) { [self bgScanForThermometer]; return; }
-    if (!self.bgThermometerPeripheral) {
-        self.bgThermometerPeripheral = [centralManager retrievePeripheralsWithIdentifiers:@[self.bgThermometerID]].firstObject;
-        if (!self.bgThermometerPeripheral) { [self bgScanForThermometer]; return; }
-        self.bgThermometerPeripheral.delegate = self;
+- (void)bgConnectJumpers {
+    if (!self.bgRunning || self.bgDisconnecting.count || centralManager.state != CBManagerStatePoweredOn) return;
+    for (BLEBackgroundJumper *jumper in [self bgJumpers]) {
+        if (![self bgJumperValid:jumper] || !jumper.serial.length) continue;
+        if (!jumper.peripheral) {
+            jumper.peripheral = [centralManager retrievePeripheralsWithIdentifiers:@[jumper.identifier]].firstObject;
+            jumper.peripheral.delegate = self;
+        }
+        if (jumper.peripheral.state == CBPeripheralStateConnected) [self bgResumeJumper:jumper];
+        else if (jumper.peripheral && jumper.peripheral.state == CBPeripheralStateDisconnected)
+            [centralManager connectPeripheral:jumper.peripheral options:nil];
     }
-    if (self.bgThermometerPeripheral.state == CBPeripheralStateConnected) [self bgResumeThermometer:self.bgThermometerPeripheral];
-    else if (self.bgThermometerPeripheral.state == CBPeripheralStateDisconnected) [centralManager connectPeripheral:self.bgThermometerPeripheral options:nil];
+    [self bgUpdateJumperScan];
 }
 
-- (void)bgDiscoverThermometerCharacteristics:(CBPeripheral *)peripheral error:(NSError *)error {
-    if (!self.bgRunning || ![self bgThermometerValid]) return;
+- (void)bgDiscoverJumperCharacteristics:(BLEBackgroundJumper *)jumper error:(NSError *)error {
+    if (!self.bgRunning || ![self bgJumperValid:jumper]) return;
     NSMutableArray<CBService *> *supported = NSMutableArray.array;
-    if (!error) for (CBService *service in peripheral.services) {
-        if ([self bgThermometerMeasurementUUID:service]) [supported addObject:service];
+    if (!error) for (CBService *service in jumper.peripheral.services) {
+        if ([self bgJumperMeasurementUUID:service jumper:jumper]) [supported addObject:service];
     }
-    self.bgThermometerServicesPending = supported.count;
-    if (supported.count == 0) { [self bgDisconnectThermometer]; return; }
+    jumper.servicesPending = supported.count;
+    if (supported.count == 0) { [self bgDisconnectJumper:jumper]; return; }
     for (CBService *service in supported) {
-        [peripheral discoverCharacteristics:@[[self bgThermometerMeasurementUUID:service]] forService:service];
+        [jumper.peripheral discoverCharacteristics:@[[self bgJumperMeasurementUUID:service jumper:jumper]] forService:service];
     }
+}
+
+- (void)bgScheduleOximeterQuietPeriod:(dispatch_block_t)completion {
+    if (self.bgOximeterQuietCheck) dispatch_block_cancel(self.bgOximeterQuietCheck);
+    self.bgOximeterQuietCheck = dispatch_block_create(0, completion);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), self.bgOximeterQuietCheck);
+}
+
+- (void)bgDiscardOximeterCandidate {
+    self.bgOximeterCandidate = nil;
+    if (self.bgOximeterQuietCheck) dispatch_block_cancel(self.bgOximeterQuietCheck);
+    self.bgOximeterQuietCheck = nil;
+    self.bgOximeterTaskRevision++;
+    if (self.bgOximeter && self.bgOximeterTask != UIBackgroundTaskInvalid) {
+        [UIApplication.sharedApplication endBackgroundTask:self.bgOximeterTask];
+        self.bgOximeterTask = UIBackgroundTaskInvalid;
+    }
+}
+
+- (void)bgOximeterSample:(NSData *)packet {
+    BLEBackgroundJumper *jumper = self.bgOximeter;
+    NSDictionary *reading = BLEOximeterReading(packet, jumper.serial, jumper.options, NSDate.date, NSTimeZone.localTimeZone);
+    if (!reading) return;
+    self.bgOximeterCandidate = reading;
+    if (self.bgOximeterTask == UIBackgroundTaskInvalid) {
+        NSUInteger revision = ++self.bgOximeterTaskRevision;
+        self.bgOximeterTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Finish pulse oximeter reading" expirationHandler:^{
+            if (revision != self.bgOximeterTaskRevision) return;
+            [self bgRecord:@"oximeter_quiet_period_expired" details:@{}];
+            [self bgDiscardOximeterCandidate];
+        }];
+    }
+    if (!self.bgOximeterStreamStarted) {
+        self.bgOximeterStreamStarted = YES;
+        [self bgRecord:@"oximeter_reading_started" details:@{}];
+        if (![jumper.options[@"notifyStarted"] isEqual:@NO] && [self bgCanPostBackgroundNotification]) {
+            [self bgPostLocalNotification:@{@"title":@"Pulse oximeter reading started",
+                @"body":@"Your reading will be uploaded after you remove your finger from the pulse oximeter."}
+                identifier:NSUUID.UUID.UUIDString];
+        }
+    }
+    NSUInteger revision = self.bgOximeterTaskRevision;
+    [self bgScheduleOximeterQuietPeriod:^{
+        if (revision != self.bgOximeterTaskRevision) return;
+        NSDictionary *candidate = self.bgOximeterCandidate;
+        if (self.bgRunning && [self bgJumperValid:jumper]) [self bgUploadLiveReading:candidate jumper:jumper];
+        [self bgDiscardOximeterCandidate];
+        self.bgOximeterStreamStarted = NO;
+    }];
 }
 
 - (void)bgEnterBackground {
-    BOOL reading = [self bgGlucoseValid] || [self bgThermometerValid];
+    BOOL reading = [self bgHasLiveReading];
     if ((!self.bgArmed && !reading) || UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) return;
     if (self.bgOwnsBluetooth) {
         // A restored subscription may have arrived while the app was inactive.
@@ -1313,7 +1462,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 
 - (void)bgConnect {
     BOOL watch = self.bgArmed && !self.bgWatchFailed && [self bgRecoveryValid];
-    if (!self.bgRunning || (!watch && ![self bgGlucoseValid] && ![self bgThermometerValid]) ||
+    if (!self.bgRunning || (!watch && ![self bgHasLiveReading]) ||
         (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground && !self.bgRecoveringAtLaunch)) {
         [self bgEnterForeground]; return;
     }
@@ -1321,7 +1470,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         [self bgRecord:@"bluetooth_unavailable" details:@{}]; [self bgEndHandoffTime]; return;
     }
     [self bgConnectGlucose];
-    [self bgConnectThermometer];
+    [self bgConnectJumpers];
     if (!watch || self.bgPeripheral) { [self bgEndHandoffTime]; return; }
     NSArray *peripherals = [centralManager retrievePeripheralsWithIdentifiers:@[self.bgDeviceID]];
     if (peripherals.count == 0) {
@@ -1341,9 +1490,11 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 - (void)bgEnterForeground {
     self.bgRecoveringAtLaunch = NO;
     self.bgRunning = NO;
-    [self bgStopThermometerScan];
+    [self bgStopJumperScan];
+    [self bgDiscardOximeterCandidate];
+    self.bgOximeterStreamStarted = NO;
     [self bgDisconnectGlucose];
-    [self bgDisconnectThermometer];
+    for (BLEBackgroundJumper *jumper in [self bgJumpers]) [self bgDisconnectJumper:jumper];
     self.bgDiscoveryStage = 0;
     self.bgSubscriptionPending = NO;
     self.bgNotifyCharacteristic = nil;
@@ -1366,7 +1517,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 }
 
 - (void)bgFinishStop {
-    if (self.bgGlucosePeripheral || self.bgThermometerPeripheral ||
+    if (self.bgGlucosePeripheral || self.bgThermometer.peripheral || self.bgOximeter.peripheral ||
         (self.bgPeripheral && self.bgPeripheral.state != CBPeripheralStateDisconnected) || self.bgDisconnecting.count) return;
     BOOL wasOwner = self.bgOwnsBluetooth;
     self.bgOwnsBluetooth = self.bgAccessorySetup;
@@ -2235,7 +2386,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 // All foreground operations remain the installed plugin's implementation.
 // Reject late JS operations during native ownership instead of silently hanging.
 - (BOOL)bgBlockCommand:(CDVInvokedUrlCommand *)command {
-    BOOL armed = self.bgArmed || [self bgGlucoseValid] || [self bgThermometerValid];
+    BOOL armed = self.bgArmed || [self bgHasLiveReading];
     if (!self.bgOwnsBluetooth && !(armed && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground)) return NO;
     [self bgReply:command error:@"Bluetooth is owned by the native background monitor."];
     return YES;
@@ -2312,12 +2463,11 @@ BG_GUARD(rssi)
     BOOL recover = self.bgArmed && self.bgProtocol && [self bgRecoveryValid] &&
         (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground ||
             self.bgRecoveringAtLaunch || self.bgOwnsBluetooth);
-    BOOL recoverGlucose = [self bgGlucoseValid] && (self.bgRecoveringAtLaunch ||
-        UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
-    BOOL recoverThermometer = [self bgThermometerValid] && (self.bgRecoveringAtLaunch ||
-        UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+    BOOL background = self.bgRecoveringAtLaunch || UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
+    BOOL recoverGlucose = background && [self bgGlucoseValid];
     for (CBPeripheral *peripheral in state[CBCentralManagerRestoredStatePeripheralsKey]) {
         peripheral.delegate = self;
+        BLEBackgroundJumper *jumper = [self bgJumperForIdentifier:peripheral.identifier];
         if (recover && [peripheral.identifier isEqual:self.bgDeviceID] && !self.bgPeripheral) {
             self.bgPeripheral = peripheral;
             self.bgOwnsBluetooth = YES;
@@ -2330,21 +2480,21 @@ BG_GUARD(rssi)
             self.bgOwnsBluetooth = YES;
             self.bgRunning = YES;
             [self bgBindGlucoseCharacteristics:peripheral];
-        } else if (recoverThermometer && self.bgThermometerSerial.length &&
-            [peripheral.identifier isEqual:self.bgThermometerID] && !self.bgThermometerPeripheral) {
-            self.bgThermometerPeripheral = peripheral;
+        } else if (background && [self bgJumperValid:jumper] && jumper.serial.length && !jumper.peripheral) {
+            jumper.peripheral = peripheral;
             self.bgOwnsBluetooth = YES;
             self.bgRunning = YES;
-            [self bgBindThermometerMeasurement:peripheral];
+            [self bgBindJumperMeasurement:jumper];
         } else if (peripheral.state != CBPeripheralStateDisconnected) [self.bgRestoredToCancel addObject:peripheral];
     }
     [self bgCancelRestoredWork:central];
     [self bgRecord:@"state_restored" details:@{@"matchedAccessory":@(self.bgPeripheral != nil),
-        @"matchedGlucose":@(self.bgGlucosePeripheral != nil), @"matchedThermometer":@(self.bgThermometerPeripheral != nil)}];
-    if (recover || recoverGlucose || recoverThermometer) {
+        @"matchedGlucose":@(self.bgGlucosePeripheral != nil), @"matchedThermometer":@(self.bgThermometer.peripheral != nil),
+        @"matchedOximeter":@(self.bgOximeter.peripheral != nil)}];
+    if (recover || (background && [self bgHasLiveReading])) {
         self.bgOwnsBluetooth = YES; self.bgRunning = YES;
         if (central.state == CBManagerStatePoweredOn) {
-            if (self.bgPeripheral) { [self bgConnectGlucose]; [self bgConnectThermometer]; [self bgResumePeripheral]; }
+            if (self.bgPeripheral) { [self bgConnectGlucose]; [self bgConnectJumpers]; [self bgResumePeripheral]; }
             else [self bgConnect];
         }
     }
@@ -2416,7 +2566,7 @@ BG_GUARD(rssi)
 
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral advertisementData:(NSDictionary *)advertisementData RSSI:(NSNumber *)RSSI {
     if (central == centralManager && self.bgOwnsBluetooth) {
-        [self bgDiscoverThermometer:peripheral advertisement:advertisementData];
+        [self bgDiscoverJumper:peripheral advertisement:advertisementData];
         return;
     }
     if (!self.bgForegroundScanObserved) {
@@ -2496,7 +2646,7 @@ BG_GUARD(rssi)
     }
     if (self.bgRunning && central.state == CBManagerStatePoweredOn && self.bgDisconnecting.count == 0) {
         [self bgConnectGlucose];
-        [self bgConnectThermometer];
+        [self bgConnectJumpers];
         if (!self.bgPeripheral) [self bgConnect];
         else if (!self.bgWatchFailed && self.bgPeripheral.state == CBPeripheralStateConnected) [self bgResumePeripheral];
         else if (!self.bgWatchFailed && self.bgPeripheral.state == CBPeripheralStateDisconnected) [central connectPeripheral:self.bgPeripheral options:nil];
@@ -2515,9 +2665,9 @@ BG_GUARD(rssi)
         if (central.state == CBManagerStatePoweredOff || central.state == CBManagerStateResetting ||
             central.state == CBManagerStateUnauthorized || central.state == CBManagerStateUnsupported) {
             self.bgPeripheral = nil;
-            self.bgThermometerScanning = NO;
+            self.bgJumperScanning = NO;
             [self bgResetGlucoseConnection];
-            [self bgResetThermometerConnection];
+            for (BLEBackgroundJumper *jumper in [self bgJumpers]) [self bgResetJumperConnection:jumper];
             [self.bgDisconnecting removeAllObjects];
             [self bgEndHandoffTime];
             if (!self.bgRunning) [self bgFinishStop];
@@ -2527,7 +2677,8 @@ BG_GUARD(rssi)
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
     if (peripheral == self.bgGlucosePeripheral) { [self bgResumeGlucose:peripheral]; return; }
-    if (peripheral == self.bgThermometerPeripheral) { [self bgResumeThermometer:peripheral]; return; }
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) { [self bgResumeJumper:jumper]; return; }
     if (peripheral == self.bgPeripheral && self.bgOwnsBluetooth) {
         if (!self.bgRunning || self.bgWatchFailed) { [central cancelPeripheralConnection:peripheral]; return; }
         [self bgRecord:@"device_connected" details:@{}];
@@ -2540,12 +2691,13 @@ BG_GUARD(rssi)
 
 - (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
     if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseDisconnected]; return; }
-    if (peripheral == self.bgThermometerPeripheral) { [self bgThermometerDisconnected]; return; }
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) { [self bgJumperDisconnected:jumper]; return; }
     if (peripheral == self.bgPeripheral && self.bgOwnsBluetooth) {
         self.bgConnectionFailures++;
         if (self.bgConnectionFailures >= [self.bgProtocol.configuration[@"maxConnectionFailures"] ?: @3 unsignedIntegerValue]) {
             self.bgWatchFailed = YES;
-            if (![self bgGlucoseValid] && ![self bgThermometerValid]) self.bgRunning = NO;
+            if (![self bgHasLiveReading]) self.bgRunning = NO;
             [self bgRecord:@"connection_retry_limit" details:@{}];
         }
     }
@@ -2556,7 +2708,8 @@ BG_GUARD(rssi)
 
 - (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
     if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseDisconnected]; return; }
-    if (peripheral == self.bgThermometerPeripheral) { [self bgThermometerDisconnected]; return; }
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) { [self bgJumperDisconnected:jumper]; return; }
     if (peripheral == self.bgPeripheral && self.bgOwnsBluetooth) {
         [self bgRecord:@"device_disconnected" details:error ? @{@"error":error.localizedDescription} : @{}];
         self.bgDiscoveryStage = 0;
@@ -2581,7 +2734,8 @@ BG_GUARD(rssi)
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
     if (peripheral == self.bgGlucosePeripheral) { [self bgDiscoverGlucoseCharacteristics:peripheral error:error]; return; }
-    if (peripheral == self.bgThermometerPeripheral) { [self bgDiscoverThermometerCharacteristics:peripheral error:error]; return; }
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) { [self bgDiscoverJumperCharacteristics:jumper error:error]; return; }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didDiscoverServices:error]; return; }
     if (!self.bgRunning || self.bgWatchFailed) return;
     if (self.bgHistoryIdentityStage == BLEBPIdentityService) {
@@ -2604,13 +2758,14 @@ BG_GUARD(rssi)
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
     if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseCharacteristics:service error:error]; return; }
-    if (peripheral == self.bgThermometerPeripheral) {
-        if (!self.bgRunning || ![self bgThermometerValid] || self.bgThermometerMeasurement ||
-            !self.bgThermometerServicesPending || ![self bgThermometerMeasurementUUID:service]) return;
-        self.bgThermometerServicesPending--;
-        if (!error) [self bgBindThermometerMeasurement:peripheral];
-        if (self.bgThermometerMeasurement) [self bgEnableThermometerNotifications];
-        else if (!self.bgThermometerServicesPending) [self bgDisconnectThermometer];
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) {
+        if (!self.bgRunning || ![self bgJumperValid:jumper] || jumper.measurement ||
+            !jumper.servicesPending || ![self bgJumperMeasurementUUID:service jumper:jumper]) return;
+        jumper.servicesPending--;
+        if (!error) [self bgBindJumperMeasurement:jumper];
+        if (jumper.measurement) [self bgEnableJumperNotifications:jumper];
+        else if (!jumper.servicesPending) [self bgDisconnectJumper:jumper];
         return;
     }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didDiscoverCharacteristicsForService:service error:error]; return; }
@@ -2639,11 +2794,12 @@ BG_GUARD(rssi)
         else [self bgRecord:@"glucose_notifications_enabled" details:@{}];
         return;
     }
-    if (peripheral == self.bgThermometerPeripheral) {
-        if (!self.bgRunning || ![self bgThermometerValid] || characteristic != self.bgThermometerMeasurement) return;
-        self.bgThermometerSubscribing = NO;
-        if (error || !characteristic.isNotifying) [self bgDisconnectThermometer];
-        else [self bgRecord:@"temperature_notifications_enabled" details:@{}];
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) {
+        if (!self.bgRunning || ![self bgJumperValid:jumper] || characteristic != jumper.measurement) return;
+        jumper.subscribing = NO;
+        if (error || !characteristic.isNotifying) [self bgDisconnectJumper:jumper];
+        else [self bgRecord:[[self bgReadingEventPrefix:jumper] stringByAppendingString:@"notifications_enabled"] details:@{}];
         return;
     }
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didUpdateNotificationStateForCharacteristic:characteristic error:error]; return; }
@@ -2658,11 +2814,12 @@ BG_GUARD(rssi)
 
 - (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
     if (peripheral == self.bgGlucosePeripheral) { [self bgGlucoseValue:characteristic error:error]; return; }
-    if (peripheral == self.bgThermometerPeripheral) {
-        if (!error && self.bgRunning && [self bgThermometerValid] && characteristic == self.bgThermometerMeasurement) {
-            NSDictionary *reading = BLETemperatureReading(characteristic.value, self.bgThermometerSerial,
-                self.bgThermometerOptions, NSDate.date, NSTimeZone.localTimeZone);
-            [self bgUploadLiveReading:reading thermometer:YES];
+    BLEBackgroundJumper *jumper = [self bgJumperForPeripheral:peripheral];
+    if (jumper) {
+        if (!error && self.bgRunning && [self bgJumperValid:jumper] && characteristic == jumper.measurement) {
+            if (jumper.oximeter) [self bgOximeterSample:characteristic.value];
+            else [self bgUploadLiveReading:BLETemperatureReading(characteristic.value, jumper.serial,
+                jumper.options, NSDate.date, NSTimeZone.localTimeZone) jumper:jumper];
         }
         return;
     }
@@ -2690,7 +2847,7 @@ BG_GUARD(rssi)
         if (self.bgRunning && self.bgGlucoseClockPending && characteristic == self.bgGlucoseClock) [self bgFinishGlucoseClock:error == nil];
         return;
     }
-    if (peripheral == self.bgThermometerPeripheral) return;
+    if ([self bgJumperForPeripheral:peripheral]) return;
     if (peripheral != self.bgPeripheral || !self.bgOwnsBluetooth) { [super peripheral:peripheral didWriteValueForCharacteristic:characteristic error:error]; return; }
     if (characteristic == self.bgWriteCharacteristic) [self bgCompleteWrite:error];
 }

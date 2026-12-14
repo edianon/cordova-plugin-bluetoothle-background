@@ -57,6 +57,23 @@ test('thermometer configuration and credential use independent actions on the sh
     ]);
 });
 
+test('oximeter configuration preserves an independently disabled start prompt', async t => {
+    const options = { deviceId: 'oximeter', notifyStarted: false, notifyUpload: true };
+    const calls = [];
+    t.after(() => { delete global.cordova; });
+    global.cordova = { exec(resolve, reject, service, method, args) {
+        calls.push({ service, method, args }); resolve({});
+    } };
+    await bridge.setJumperOximeter(options);
+    await bridge.syncJumperOximeterCredential('synthetic-token');
+    await bridge.setJumperOximeter();
+    assert.deepEqual(calls, [
+        { service: 'BluetoothLePlugin', method: 'backgroundSetJumperOximeter', args: [options] },
+        { service: 'BluetoothLePlugin', method: 'backgroundSyncJumperOximeterCredential', args: [{ token: 'synthetic-token' }] },
+        { service: 'BluetoothLePlugin', method: 'backgroundSetJumperOximeter', args: [{}] }
+    ]);
+});
+
 test('a timed step test passes seconds separately from the saved session', async t => {
     const session = { accountId: 'test', expiresAt: 4000000000 };
     t.after(() => { delete global.cordova; });

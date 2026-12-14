@@ -32,6 +32,8 @@ exports.setEmpecsGlucose = function (options) { return call('backgroundSetEmpecs
 exports.syncEmpecsGlucoseCredential = function (token) { return call('backgroundSyncEmpecsGlucoseCredential', { token: token }); };
 exports.setJumperThermometer = function (options) { return call('backgroundSetJumperThermometer', options); };
 exports.syncJumperThermometerCredential = function (token) { return call('backgroundSyncJumperThermometerCredential', { token: token }); };
+exports.setJumperOximeter = function (options) { return call('backgroundSetJumperOximeter', options); };
+exports.syncJumperOximeterCredential = function (token) { return call('backgroundSyncJumperOximeterCredential', { token: token }); };
 exports.armUrionStepsTest = function (session, delaySeconds) {
     return call('backgroundArmUrionStepsTest', delaySeconds === undefined ? session : Object.assign({}, session, { delaySeconds: delaySeconds }));
 };

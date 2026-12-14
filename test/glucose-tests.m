@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "BLEBackgroundGlucose.h"
 #import "BLEBackgroundTemperature.h"
+#import "BLEBackgroundOximeter.h"
 
 int main(void) {
     @autoreleasepool {
@@ -51,6 +52,15 @@ int main(void) {
         NSCAssert(!BLETemperatureReading([NSData dataWithBytes:invalid length:sizeof(invalid)], temperatureSerial, thermometer, now, zone), @"Bad checksum is skipped");
         NSCAssert(!BLETemperatureReading([NSData dataWithBytes:forehead length:sizeof(forehead) - 1], temperatureSerial, thermometer, now, zone), @"Short packet is skipped");
         NSCAssert(!BLETemperatureReading([NSData dataWithBytes:forehead length:sizeof(forehead)], nil, thermometer, now, zone), @"A thermometer reading requires a verified serial");
+        NSString *oximeterSerial = BLEOximeterSerial([NSData dataWithBytes:manufacturer length:sizeof(manufacturer)]);
+        NSCAssert([oximeterSerial isEqual:@"jpo341211223344"], @"Oximeter serial uses the first six manufacturer-data bytes");
+        const uint8_t oximeter[] = {0x81, 83, 98, 0};
+        const uint8_t badOximeter[] = {0x81, 83, 101, 0};
+        NSDictionary *oxygen = BLEOximeterReading([NSData dataWithBytes:oximeter length:sizeof(oximeter)], oximeterSerial, options, now, zone);
+        NSCAssert([oxygen[@"readingValue"][@"spo2"] isEqual:@98] && [oxygen[@"readingValue"][@"pulseRate"] isEqual:@83] &&
+            [oxygen[@"date"] isEqual:@"2026-12-14T02:15:59Z"], @"Oximeter upload carries SpO2, pulse rate and receipt time");
+        NSCAssert(!BLEOximeterReading([NSData dataWithBytes:badOximeter length:sizeof(badOximeter)], oximeterSerial, options, now, zone),
+            @"Reject an invalid oximeter sample");
         puts("EMPECS and Jumper iOS decoders and upload outcomes passed");
     }
 }

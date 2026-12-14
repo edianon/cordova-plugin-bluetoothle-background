@@ -14,6 +14,8 @@
 - (void)backgroundSyncEmpecsGlucoseCredential:(CDVInvokedUrlCommand *)command;
 - (void)backgroundSetJumperThermometer:(CDVInvokedUrlCommand *)command;
 - (void)backgroundSyncJumperThermometerCredential:(CDVInvokedUrlCommand *)command;
+- (void)backgroundSetJumperOximeter:(CDVInvokedUrlCommand *)command;
+- (void)backgroundSyncJumperOximeterCredential:(CDVInvokedUrlCommand *)command;
 - (void)backgroundArmUrionStepsTest:(CDVInvokedUrlCommand *)command;
 - (void)backgroundPrepareAccessorySetup:(CDVInvokedUrlCommand *)command;
 - (void)backgroundFinishAccessorySetup:(CDVInvokedUrlCommand *)command;
