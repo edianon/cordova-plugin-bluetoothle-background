@@ -22,6 +22,7 @@ public final class ServiceRuntimeTests {
     private static final List<JSONObject> bodies = new CopyOnWriteArrayList<>();
     private static final List<String> requests = new CopyOnWriteArrayList<>();
     private static final BlockingQueue<Integer> codes = new LinkedBlockingQueue<>();
+    private static final BlockingQueue<String> watchHistoryResponses = new LinkedBlockingQueue<>();
     private static volatile String stepPostResponse;
     private static JSONObject obj(Object... pairs) { return BLEBackgroundProtocol.object(pairs); }
     private static void check(boolean value,String message) { checks++; if(!value) throw new AssertionError(message); }
@@ -131,6 +132,7 @@ public final class ServiceRuntimeTests {
         if (!hostPolicy) {
             JSONObject options = recovery.history(System.currentTimeMillis() / 1000.0);
             options.put("androidSerialSource", "deviceAddress");
+            options.put("serialPrefix", "smtest");
             recovery.setHistory(options, System.currentTimeMillis() / 1000.0);
         }
         BLEBackgroundService service = service();
@@ -147,9 +149,12 @@ public final class ServiceRuntimeTests {
         receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x14, 0xffffffffL));
         awaitPosts(before + 1);
         JSONObject upload = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
-        check("bpw010203040506".equals(upload.optString("serial")), "BP uses the connected watch's Android Bluetooth address");
-        check(recovery.cursor("bpw010203040506", BLEBackgroundHistory.BP).optLong("timestamp") == 1794873000,
-            "the Android address-derived serial also keys the upload cursor");
+        String uploadSerial = hostPolicy ? "bpw010203040506" : "smtestbpw010203040506";
+        check(uploadSerial.equals(upload.optString("serial")), "BP adds the test prefix to the address-derived upload serial");
+        check(recovery.cursor(uploadSerial, BLEBackgroundHistory.BP).optLong("timestamp") == 1794873000,
+            "the serial sent to the server also keys the upload cursor");
+        if (!hostPolicy) check(recovery.cursor("bpw010203040506", BLEBackgroundHistory.BP).optLong("timestamp") == 0,
+            "A test upload does not advance the production cursor");
         service.onDestroy();
         Resources.hostUsesAddressSerial = false;
     }
@@ -159,6 +164,55 @@ public final class ServiceRuntimeTests {
         codes.add(401);int before=posts.get();receive(gatt,characteristics[0],new byte[]{0x51,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0});awaitPosts(before+1);
         check(!BLEBackgroundStore.current.active(System.currentTimeMillis()/1000.0),"HTTP authentication rejection revokes native recovery");service.onDestroy();
     }
+    private static void watchHistoryUploadResponses() throws Exception {
+        JSONArray duplicate = new JSONArray().put(obj("message", "DUPLICATE reading"));
+        JSONArray rejected = new JSONArray().put(obj("error", "possible_malformed_reading"));
+        JSONArray mixed = new JSONArray().put(duplicate.get(0)).put(rejected.get(0));
+        String duplicateReply = obj("rawResponse", obj("errorFound", duplicate)).toString();
+        verifyWatchHistoryResponse(409, duplicateReply, false, 1794873000, true);
+        verifyWatchHistoryResponse(200, obj("errorFound", rejected).toString(), false, 0, true);
+        verifyWatchHistoryResponse(200, obj("errorFound", mixed).toString(), true, 1794873000, true);
+        verifyWatchHistoryResponse(401, duplicateReply, false, 0, false);
+    }
+
+    private static void verifyWatchHistoryResponse(int status, String response, boolean batch, long expectedCursor,
+                                                   boolean remainsAuthorized) throws Exception {
+        BLEBackgroundRecovery recovery = setup(new RecoveryHistoryTests.Memory(), true);
+        JSONObject options = recovery.history(System.currentTimeMillis() / 1000.0);
+        options.put("url", "https://example.invalid/watch-history-test");
+        recovery.setHistory(options, 0);
+        BLEBackgroundService service = service();
+        BluetoothGatt gatt = recover(service);
+        BluetoothGattCharacteristic[] characteristics = subscribe(gatt, true);
+        gatt.callbacks.onCharacteristicRead(gatt, characteristics[2], new byte[]{1, 2, 3, 0, 0, 6, 7, 8}, 0);
+        Handler.idle();
+        gatt.callbacks.onCharacteristicWrite(gatt, characteristics[1], 0);
+        Handler.idle();
+        int before = posts.get();
+        int readingCount = batch ? 3 : 1;
+        for (int index = readingCount - 1; index >= 0; index--) {
+            byte[] reading = BLEBackgroundHistory.command(0x14, 1794873000 + index);
+            reading[5] = 80; reading[6] = 120; reading[7] = 70;
+            receive(gatt, characteristics[0], reading);
+        }
+        if (batch) {
+            codes.add(201);
+            watchHistoryResponses.add("{}");
+        }
+        codes.add(status);
+        watchHistoryResponses.add(response);
+        receive(gatt, characteristics[0], BLEBackgroundHistory.command(0x14, 0xffffffffL));
+        awaitPosts(before + (batch ? 2 : 1));
+        check(bodies.get(bodies.size() - 1).getJSONArray("readings").length() == (batch ? 2 : 1),
+            "History retains oldest-first and batch uploads");
+        check(recovery.cursor("bpw080706030201", BLEBackgroundHistory.BP).optLong("timestamp") == expectedCursor,
+            "Watch history cursor reflects confirmed delivery for HTTP " + status + " " + response);
+        check(recovery.active(System.currentTimeMillis() / 1000.0) == remainsAuthorized,
+            "History auth rejection still revokes credentials even when the response contains duplicate");
+        service.onDestroy();
+        watchHistoryResponses.clear();
+    }
+
     private static void uploadNotifications() throws Exception {
         BLEBackgroundRecovery recovery = setup(new RecoveryHistoryTests.Memory(), false);
         JSONObject message = obj("title", "Watch data uploaded", "body", "Blood pressure uploaded");
@@ -357,6 +411,7 @@ public final class ServiceRuntimeTests {
         setup(new RecoveryHistoryTests.Memory(), false).revoke();
         BLEBackgroundStore.glucoseOptions = obj("deviceId", ADDRESS, "session", session(), "patientId", "runtime-account",
             "url", "https://example.invalid/glucose", "headers", obj("x-auth-token", "synthetic"),
+            "serialPrefix", "smtest",
             "device", "EMPECS", "readingType", "gl", "source", "mobile", "notifyReceived", true, "notifyUpload", true);
         BLEBackgroundService service = service();
         BluetoothGatt gatt = recover(service);
@@ -387,7 +442,7 @@ public final class ServiceRuntimeTests {
         gatt.callbacks.onCharacteristicRead(gatt, serial, new byte[]{'M', '1'}, 0); Handler.idle();
         awaitPosts(before + 1);
         JSONObject reading = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
-        check(reading.getString("serial").equals("M1") && reading.getJSONObject("readingValue").getInt("glucose") == 110,
+        check(reading.getString("serial").equals("smtestM1") && reading.getJSONObject("readingValue").getInt("glucose") == 110,
             "Native upload uses the live meter value and serial in the foreground payload format");
         check(notifications.delivered.size() == 3 && notifications.delivered.get(1).title.equals("Glucose reading received") &&
             notifications.delivered.get(2).title.equals("Glucose reading uploaded") &&
@@ -432,7 +487,8 @@ public final class ServiceRuntimeTests {
         check(BLEBackgroundReadingMonitor.valid(new JSONObject(options.toString()).put("deviceId", "wrong")) == null,
             "Reject an invalid Android Bluetooth address");
         for (boolean legacy : new boolean[]{false, true}) {
-            BLEBackgroundStore.thermometerOptions = legacy ? new JSONObject(options.toString()).put("serial", "ignored") : options;
+            BLEBackgroundStore.thermometerOptions = legacy ?
+                new JSONObject(options.toString()).put("serial", "ignored").put("serialPrefix", "smtest") : options;
             BLEBackgroundService service = service();
             BluetoothGatt gatt = recover(service);
             UUID serviceId = BLEBackgroundProtocol.uuid(legacy ? "cdeacb80-5235-4c07-8846-93a37ee6b86d" : "FFF0");
@@ -455,7 +511,8 @@ public final class ServiceRuntimeTests {
             Handler.idle();
             awaitPosts(before + 1);
             JSONObject reading = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
-            check(reading.getString("serial").equals("jtm11223344abcd") && reading.getString("manual").equals("false") &&
+            String uploadSerial = legacy ? "smtestjtm11223344abcd" : "jtm11223344abcd";
+            check(reading.getString("serial").equals(uploadSerial) && reading.getString("manual").equals("false") &&
                 reading.getString("device").equals("jumper") && reading.getString("timezone").equals(java.time.ZoneId.systemDefault().getId()) &&
                 reading.getJSONObject("readingValue").getDouble("temperature") == 36.2 && reading.getJSONArray("value").getDouble(0) == 36.2,
                 "Native payload matches the foreground temperature reading");
@@ -509,6 +566,7 @@ public final class ServiceRuntimeTests {
         setup(new RecoveryHistoryTests.Memory(), false).revoke();
         BLEBackgroundStore.oximeterOptions = obj("deviceId", "11:22:33:44:AB:CD", "session", session(), "patientId", "runtime-account",
             "url", "https://example.invalid/oxygen", "headers", obj("x-auth-token", "synthetic"),
+            "serialPrefix", "smtest",
             "device", "jumper", "readingType", "oxygen", "source", "mobile", "notifyReceived", true, "notifyUpload", true);
         BLEBackgroundService service = service();
         BluetoothGatt gatt = recover(service);
@@ -524,25 +582,38 @@ public final class ServiceRuntimeTests {
         check(gatt.subscriptions == 1 && gatt.reads == 0 && gatt.writes.isEmpty(), "Jumper oximeter subscribes to live data");
         int before = posts.get();
         List<Notification> alerts = service.getSystemService(NotificationManager.class).delivered;
-        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, new byte[]{(byte) 0x81, 0, 0});
+        byte[] invalidPacket = {(byte) 0x81, 0, 0};
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, invalidPacket);
         Handler.idle();
+        Handler.advance(2000);
         check(alerts.size() == 1 && posts.get() == before, "Invalid samples stay silent");
         gatt.callbacks.onCharacteristicChanged(gatt, oximeter, new byte[]{(byte) 0x81, 80, 96});
         Handler.idle();
         check(alerts.size() == 2 && alerts.get(1).title.equals("Pulse oximeter reading started") &&
             alerts.get(1).text.equals("Your reading will be uploaded after you remove your finger from the pulse oximeter."),
             "The first sample posts the finger-removal instructions");
-        Handler.advance(1500);
+        for (int index = 0; index < 4; index++) {
+            Handler.advance(450);
+            gatt.callbacks.onCharacteristicChanged(gatt, oximeter, invalidPacket);
+            Handler.idle();
+        }
+        Handler.advance(200);
+        check(posts.get() == before && alerts.size() == 2, "Out-of-range samples keep an active stream open");
         byte[] finalPacket = {(byte) 0x81, 83, 98};
         gatt.callbacks.onCharacteristicChanged(gatt, oximeter, finalPacket);
         Handler.idle();
+        Handler.advance(1500);
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, invalidPacket);
+        Handler.idle();
         Handler.advance(1999);
         check(posts.get() == before && alerts.size() == 2, "New samples delay upload and produce no extra start notification");
+        gatt.callbacks.onCharacteristicChanged(gatt, oximeter, new byte[]{(byte) 0x80, 0, 0});
+        Handler.idle();
         stepPostResponse = "{}";
         Handler.advance(1);
         awaitPosts(before + 1);
         JSONObject reading = bodies.get(bodies.size() - 1).getJSONArray("readings").getJSONObject(0);
-        check(reading.getString("serial").equals("jpo11223344abcd") && reading.getJSONArray("value").getInt(0) == 98 &&
+        check(reading.getString("serial").equals("smtestjpo11223344abcd") && reading.getJSONArray("value").getInt(0) == 98 &&
             reading.getJSONArray("value").getInt(1) == 83 && reading.getJSONObject("readingValue").getInt("spo2") == 98 &&
             reading.getJSONObject("readingValue").getInt("pulseRate") == 83, "Only the last pair is posted under the address-derived serial");
         check(alerts.size() == 4 && alerts.get(2).title.equals("Blood oxygen reading received") &&
@@ -595,7 +666,11 @@ public final class ServiceRuntimeTests {
                         return code == null ? 201 : code;
                     }
                     @Override public InputStream getInputStream() {
-                        String body = "{\"errorFound\":true,\"duplicate_reading\":true}";
+                        if ("/watch-history-test".equals(url.getPath())) {
+                            String body = watchHistoryResponses.remove();
+                            return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+                        }
+                        String body = "{}";
                         if (stepPostResponse != null && "POST".equals(getRequestMethod())) body = stepPostResponse;
                         if ("GET".equals(getRequestMethod())) {
                             JSONArray rows = new JSONArray();
@@ -620,7 +695,7 @@ public final class ServiceRuntimeTests {
             }};
         });
         recoveryAndBoot();nativeSOSHistoryAndRevocation();addressSerialHistory(false);addressSerialHistory(true);
-        authenticationFailure();uploadNotifications();watchDiagnostics();
+        authenticationFailure();watchHistoryUploadResponses();uploadNotifications();watchDiagnostics();
         backgroundSOSAlerts();
         backgroundStepReplacement();
         backgroundGlucoseWithoutWatch();

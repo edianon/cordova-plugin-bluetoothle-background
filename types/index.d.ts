@@ -83,7 +83,12 @@ export interface UrionHeartRateUpload {
     hourlyWindowLastMinute?: number;
 }
 
-export interface UrionBPHistoryUpload {
+export interface ReadingSerialOptions {
+    /** Optional test prefix for the serial sent to the server. Defaults to empty. */
+    serialPrefix?: string;
+}
+
+export interface UrionBPHistoryUpload extends ReadingSerialOptions {
     /** The armed iOS peripheral UUID or Android Bluetooth address. */
     deviceId: string;
     /** iOS opt-in to derive the Urion serial from advertisement manufacturer data. Omit to use System ID. */
@@ -162,7 +167,7 @@ export function clearEvents(): Promise<Status>;
 export function setSession(session?: Session, notifications?: SessionNotifications): Promise<Status>;
 /** Prepare authenticated BP and optional PO/steps delivery for the armed Urion watch on iOS/Android. */
 export function setUrionBPHistory(options: UrionBPHistoryUpload): Promise<Status>;
-export interface EmpecsGlucoseConfiguration {
+export interface EmpecsGlucoseConfiguration extends ReadingSerialOptions {
     deviceId: string;
     session: Session;
     patientId: string;

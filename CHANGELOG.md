@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 — Upload serial prefixes and history delivery (unpublished)
+
+- Add optional `serialPrefix` support for EMPECS, Jumper and Urion native reading uploads on iOS and Android. Scope Urion history cursors and step replacement to the upload serial.
+- Check HTTP and per-reading BP/PO upload results before saving progress. Accept confirmed duplicates, including HTTP 409, and retain the last confirmed progress after a non-duplicate rejection.
+- Reset the Jumper pulse oximeter quiet period on subsequent measurement packets while retaining the latest valid sample.
+- Add native regression tests for serial prefixes, delivery outcomes and oximeter timing.
+
 ## 0.4.0 — Android recovery and native history (2026-11-17, unpublished)
 
 - Persist opt-in Android enabled/session/configuration/history state and SOS claims with Android Keystore AES-GCM in credential-protected, non-backed-up storage. Revoke before teardown on disable, logout, account/credential changes, expiry and native authentication rejection.

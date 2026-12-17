@@ -1,6 +1,16 @@
 #import "BLEBackgroundReporting.h"
 
 @implementation BLEBackgroundReporting
++ (BOOL)validSerialPrefix:(NSDictionary *)options {
+    id prefix = options[@"serialPrefix"];
+    return !prefix || [prefix isKindOfClass:NSString.class];
+}
+
++ (NSString *)serialForUpload:(NSString *)serial options:(NSDictionary *)options {
+    NSString *prefix = options[@"serialPrefix"];
+    return [prefix isKindOfClass:NSString.class] && prefix.length ? [prefix stringByAppendingString:serial] : serial;
+}
+
 + (NSMutableURLRequest *)requestForIncident:(NSDictionary *)incident
     reporting:(NSDictionary *)reporting
     sentAt:(NSString *)sentAt

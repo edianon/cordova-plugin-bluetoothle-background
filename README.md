@@ -4,7 +4,7 @@ A native iOS and Android companion for **`cordova-plugin-bluetoothle` 6.7.4**. I
 
 The app supplies the device UUID, GATT UUIDs, packet format, matching rules, acknowledgement bytes, retry limits, and optional HTTP destination. Generic notification handling is configurable. The optional native iOS/Android Urion BP Watch reader supports blood pressure (BP), blood oxygen (PO/SpO₂), and daily steps. Independent opt-in EMPECS glucose, Jumper thermometer, and Jumper pulse oximeter monitors send live readings to host-prepared endpoints. The host supplies API destinations, authentication, and reading metadata.
 
-Current version: **0.7.0 (unpublished)**. Native live-reading decoder tests are included; physical device behavior and host app integration still need validation before release.
+Current version: **0.8.0 (unpublished)**. Native tests are included; physical device behavior and host app integration still need validation before release.
 
 ## iOS native recovery (0.3.0)
 
@@ -123,7 +123,7 @@ Uploads POST `{ readings: [...] }` with the native serial, supplied `device`, `r
 | BP | `{ systolic, diastolic, pulseRate }` | `[systolic, diastolic, pulseRate]` |
 | PO | `{ spo2, pulseRate: 0 }` | `[spo2, 0]` |
 
-For BP and PO, the oldest eligible reading is sent first. On HTTP success, all remaining eligible readings are sent in one batch. Every HTTP 2xx counts as success, including a JSON body containing `errorFound` or duplicate-reading errors. The response body is not used to decide success. Failure ends that type's attempt without UI error or automatic HTTP retry, and its remaining readings are discarded from memory. A later history read may fetch them again; there is no persisted failed-reading queue.
+For BP and PO, the oldest eligible reading is sent first. After confirmed delivery, all remaining eligible readings are sent in one batch. Native code checks the HTTP status and the server's per-reading results before saving progress. Confirmed duplicates count as delivered, including HTTP 409. A non-duplicate rejection in a batch leaves progress at the last confirmed upload, even on HTTP 2xx. A failed attempt ends without a UI error or automatic HTTP retry. A later history read may fetch the remaining readings again.
 
 ### Opt-in iOS heart-rate uploads
 
@@ -247,7 +247,7 @@ Call `setUrionBPHistory()` with the armed device/session and the host-prepared H
 
 The native readers mirror iOS: BP `0x14`, 50 records/page, at most ten pages; PO `0x2D` per Manila calendar day, initially today plus 29 previous days. PO's index supplies the interval (observed 60 minutes), zero slots are missing, and slots do not reveal an exact between-hour spot-measurement timestamp. Checksum-valid 16-byte `73 02` / `73 03` notifications request BP / PO refresh independently. A timed-out/invalid history exchange blocks that type until a new connection because late packets lack request IDs; another type and SOS can continue. Failed System ID ATT timeouts retire the client before any further ATT operation.
 
-Per type, native code sends the oldest eligible reading first and, on success, all remaining readings in one batch. Every HTTP 2xx counts as success, including JSON duplicate/error flags. It saves raw progress only after successful requests; a failed attempt discards its in-memory readings. BP requires a strictly newer raw timestamp; PO also accepts a different SpO2 at the latest timestamp and persists both. Account, native serial and reading type each scope progress. Upload dates reinterpret the raw timestamp's Manila clock components in the phone's current time zone, then convert to UTC; paging/cursors retain the raw timestamp. HTTP redirects are disabled. No credentials or measurement values are added to production logs.
+Per type, native code sends the oldest eligible reading first and, on success, all remaining readings in one batch. Android checks the HTTP status and the reading endpoint's response before saving raw progress. A confirmed duplicate counts as delivered, including a duplicate returned with HTTP 409. A batch containing a non-duplicate per-reading error leaves progress at the last confirmed upload, even when the server returns HTTP 2xx. A failed attempt discards its in-memory readings. BP requires a strictly newer raw timestamp; PO also accepts a different SpO2 at the latest timestamp and persists both. Account, native serial and reading type each scope progress. Upload dates reinterpret the raw timestamp's Manila clock components in the phone's current time zone, then convert to UTC; paging/cursors retain the raw timestamp. HTTP redirects are disabled. No credentials or measurement values are added to production logs.
 
 ### Android mechanism choice and limits
 
@@ -335,9 +335,13 @@ await background.setJumperOximeter({
 
 The authorized iOS peripheral's manufacturer data or the selected Android Bluetooth address supplies the `jpo` serial. The monitor uses the Jumper service `CDEACB80-5235-4C07-8846-93A37EE6B86D` and characteristic `CDEACB81-5235-4C07-8846-93A37EE6B86D`.
 
-The monitor accepts valid `0x81` samples, retains the latest SpO₂/pulse-rate pair, and posts it after two seconds without another valid sample. A disconnect during that quiet period discards the pending reading. The payload uses `readingValue: { spo2, pulseRate }` and `value: [spo2, pulseRate]`, timestamped at receipt with the phone's time zone. There is no oximeter history reader.
+The monitor retains the latest valid SpO₂/pulse-rate pair. After the first valid sample, each `0x81` measurement packet resets the two-second quiet period, including packets with out-of-range values. A disconnect during that quiet period discards the pending reading. The payload uses `readingValue: { spo2, pulseRate }` and `value: [spo2, pulseRate]`, timestamped at receipt with the phone's time zone. There is no oximeter history reader.
 
 `notifyStarted` controls the finger-removal prompt on the first valid sample and defaults to `true`. `notifyReceived` controls the alert for the finalized reading; `notifyUpload` controls the alert after a successful upload. `syncJumperOximeterCredential(currentToken)` validates restored credentials; `setJumperOximeter()` clears the configuration.
+
+## Test upload serial prefix
+
+Use the optional `serialPrefix` field in the native reading configuration for a test build. EMPECS, Jumper, and the Urion watch add it before the serial sent to the server. The watch uses the same upload serial for history cursors and step replacement. Use the native reading upload path for future devices so the prefix is applied once at the upload boundary.
 
 ## Simple TypeScript usage
 
@@ -519,6 +523,13 @@ To publish on GitHub, put this directory's contents in your chosen repository, i
 
 
 ## Versions
+
+### v0.8.0 — Upload serial prefixes and history delivery (unpublished)
+
+- Add an optional `serialPrefix` for EMPECS, Jumper and Urion reading uploads on iOS and Android. Urion history cursors and step replacement use the prefixed serial.
+- Check per-reading BP/PO upload results before advancing progress. Confirmed duplicates count as delivered, while non-duplicate rejections leave progress at the last confirmed upload.
+- Extend the Jumper pulse oximeter quiet period when additional measurement packets arrive, keeping the latest valid sample.
+- Add native regression coverage for serial prefixes, delivery outcomes and oximeter timing. No npm publication has been performed.
 
 ### v0.7.0 — Jumper pulse oximetry (unpublished)
 

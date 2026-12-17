@@ -487,7 +487,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         !self.bgArmed || ![BLEBackgroundStore canRestore:self.bgSaved now:NSDate.date.timeIntervalSince1970] ||
         ![identifier isEqual:self.bgDeviceID] ||
         ![session isKindOfClass:NSDictionary.class] || ![session isEqual:self.bgSaved[@"session"]] ||
-        ![BLEBackgroundBPHistory validUploadOptions:options] ||
+        ![BLEBackgroundBPHistory validUploadOptions:options] || ![BLEBackgroundReporting validSerialPrefix:options] ||
         (poReadingType && (![poReadingType isKindOfClass:NSString.class] || ![poReadingType length] ||
             [poReadingType isEqual:options[@"readingType"]])) ||
         (options[@"steps"] && ![BLEBackgroundSteps validOptions:options]) ||
@@ -503,6 +503,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     NSMutableDictionary *value = [@{@"deviceId":identifier.UUIDString, @"session":session, @"url":options[@"url"],
         @"headers":options[@"headers"], @"device":options[@"device"], @"readingType":options[@"readingType"], @"source":options[@"source"]} mutableCopy];
     value[@"poReadingType"] = poReadingType;
+    value[@"serialPrefix"] = options[@"serialPrefix"];
     value[@"steps"] = options[@"steps"];
     value[@"heartRate"] = options[@"heartRate"];
     value[@"uploadNotifications"] = options[@"uploadNotifications"];
@@ -753,7 +754,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 }
 
 - (BOOL)bgValidReadingOptions:(NSDictionary *)options {
-    if (![options isKindOfClass:NSDictionary.class]) return NO;
+    if (![options isKindOfClass:NSDictionary.class] || ![BLEBackgroundReporting validSerialPrefix:options]) return NO;
     for (NSString *key in @[@"deviceId", @"patientId", @"url", @"device", @"readingType", @"source"]) {
         if (![options[key] isKindOfClass:NSString.class] || ![options[key] length]) return NO;
     }
@@ -1032,8 +1033,10 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         [self bgPostLocalNotification:@{@"title":title, @"body":message} identifier:NSUUID.UUID.UUIDString];
     }
     if (requests.count >= 4) { [self bgRecord:[eventPrefix stringByAppendingString:@"upload_busy"] details:@{}]; return; }
+    NSMutableDictionary *payload = reading.mutableCopy;
+    payload[@"serial"] = [BLEBackgroundReporting serialForUpload:reading[@"serial"] options:options];
     NSMutableURLRequest *request = [BLEBackgroundReporting requestForIncident:@{} reporting:@{@"url":options[@"url"],
-        @"headers":options[@"headers"], @"body":@{@"readings":@[reading]}} sentAt:@"" appState:@"" error:nil];
+        @"headers":options[@"headers"], @"body":@{@"readings":@[payload]}} sentAt:@"" appState:@"" error:nil];
     if (!request) return;
     __block UIBackgroundTaskIdentifier allowance = UIBackgroundTaskInvalid;
     __block NSURLSessionDataTask *task;
@@ -1385,10 +1388,11 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 }
 
 - (void)bgOximeterSample:(NSData *)packet {
+    if (packet.length < 3 || ((const uint8_t *)packet.bytes)[0] != 0x81) return;
     BLEBackgroundJumper *jumper = self.bgOximeter;
     NSDictionary *reading = BLEOximeterReading(packet, jumper.serial, jumper.options, NSDate.date, NSTimeZone.localTimeZone);
-    if (!reading) return;
-    self.bgOximeterCandidate = reading;
+    if (!reading && !self.bgOximeterCandidate) return;
+    if (reading) self.bgOximeterCandidate = reading;
     if (self.bgOximeterTask == UIBackgroundTaskInvalid) {
         NSUInteger revision = ++self.bgOximeterTaskRevision;
         self.bgOximeterTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Finish pulse oximeter reading" expirationHandler:^{
@@ -1849,9 +1853,10 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 - (void)bgBeginHistoryRead {
     NSDictionary *options = [self bgHistoryOptions];
     if (!options) { [self bgFinishHistory:NO]; return; }
+    NSString *uploadSerial = [BLEBackgroundReporting serialForUpload:self.bgHistorySerial options:options];
     if (self.bgHistoryKind == BLEHistorySteps) {
         [self bgStepsDiagnostic:@"read" reason:nil status:0];
-        self.bgHistory = [[BLEBackgroundSteps alloc] initWithSerial:self.bgHistorySerial];
+        self.bgHistory = [[BLEBackgroundSteps alloc] initWithSerial:uploadSerial];
         [self bgRequestHistoryPage];
         return;
     }
@@ -1880,7 +1885,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         cursors = self.bgAutomaticHistoryAccounts[account];
     }
     self.bgHistoryCursors = [cursors isKindOfClass:NSDictionary.class] ? [cursors mutableCopy] : [NSMutableDictionary dictionary];
-    id cursor = self.bgHistoryCursors[self.bgHistorySerial];
+    id cursor = self.bgHistoryCursors[uploadSerial];
     NSDictionary *poCursor = isPO && [cursor isKindOfClass:NSDictionary.class] ? cursor : nil;
     NSNumber *timestamp = poCursor ? poCursor[@"timestamp"] : cursor;
     uint32_t cutoff = [timestamp isKindOfClass:NSNumber.class] ? timestamp.unsignedIntValue : 0;
@@ -1889,13 +1894,13 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         // learn the value only after a successful upload. Zero is not a sample.
         NSNumber *spo2 = poCursor[@"spo2"];
         uint8_t uploadedSpO2 = [spo2 isKindOfClass:NSNumber.class] ? spo2.unsignedCharValue : 0;
-        self.bgHistory = [[BLEBackgroundPOHistory alloc] initWithSerial:self.bgHistorySerial
+        self.bgHistory = [[BLEBackgroundPOHistory alloc] initWithSerial:uploadSerial
             lastUploadedTimestamp:cutoff spo2:uploadedSpO2 now:NSDate.date];
     } else if (isHeartRate) {
-        self.bgHistory = [[BLEBackgroundHeartRateHistory alloc] initWithSerial:self.bgHistorySerial notificationDate:self.bgHeartRateDate];
+        self.bgHistory = [[BLEBackgroundHeartRateHistory alloc] initWithSerial:uploadSerial notificationDate:self.bgHeartRateDate];
         [self bgRecord:@"heart_rate_history_read_started" details:@{}];
     } else {
-        self.bgHistory = [[BLEBackgroundBPHistory alloc] initWithSerial:self.bgHistorySerial afterTimestamp:cutoff];
+        self.bgHistory = [[BLEBackgroundBPHistory alloc] initWithSerial:uploadSerial afterTimestamp:cutoff];
         [self bgRecord:@"bp_history_read_started" details:@{}];
     }
     [self bgRequestHistoryPage];
@@ -2044,24 +2049,26 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 - (BOOL)bgSaveHistoryCursorForReading:(NSDictionary *)reading {
     NSDictionary *options = [self bgHistoryOptions];
     if (!options) return NO;
+    NSString *uploadSerial = [BLEBackgroundReporting serialForUpload:self.bgHistorySerial options:options];
     NSNumber *timestamp = reading[@"timestamp"];
     NSString *account = options[@"session"][@"accountId"];
     if (self.bgHistoryKind == BLEHistoryPO) {
-        self.bgHistoryCursors[self.bgHistorySerial] = @{@"timestamp":timestamp, @"spo2":reading[@"payload"][@"readingValue"][@"spo2"]};
+        self.bgHistoryCursors[uploadSerial] = @{@"timestamp":timestamp, @"spo2":reading[@"payload"][@"readingValue"][@"spo2"]};
         self.bgAutomaticHistoryAccounts[account] = self.bgHistoryCursors;
         return [self.bgPOHistoryStore save:@{@"accounts":self.bgAutomaticHistoryAccounts} error:nil];
     }
     if (self.bgHistoryKind == BLEHistoryHeartRate) {
-        self.bgHistoryCursors[self.bgHistorySerial] = @{@"timestamp":timestamp, @"heartRate":reading[@"payload"][@"heartRate"]};
+        self.bgHistoryCursors[uploadSerial] = @{@"timestamp":timestamp, @"heartRate":reading[@"payload"][@"heartRate"]};
         self.bgAutomaticHistoryAccounts[account] = self.bgHistoryCursors;
         return [self.bgHeartRateHistoryStore save:@{@"accounts":self.bgAutomaticHistoryAccounts} error:nil];
     }
-    self.bgHistoryCursors[self.bgHistorySerial] = timestamp;
+    self.bgHistoryCursors[uploadSerial] = timestamp;
     return [self.bgHistoryStore save:@{@"accountId":account, @"timestamps":self.bgHistoryCursors} error:nil];
 }
 
 - (void)bgUploadHeartRate:(NSDictionary *)reading options:(NSDictionary *)options {
-    id saved = self.bgHistoryCursors[self.bgHistorySerial];
+    NSString *uploadSerial = [BLEBackgroundReporting serialForUpload:self.bgHistorySerial options:options];
+    id saved = self.bgHistoryCursors[uploadSerial];
     NSDictionary *cursor = [saved isKindOfClass:NSDictionary.class] ? saved : nil;
     NSNumber *timestamp = reading[@"timestamp"];
     NSDictionary *payload = reading[@"payload"];
@@ -2233,9 +2240,9 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
         return;
     }
     BOOL isBP = self.bgHistoryKind == BLEHistoryBP;
-    [self bgPost:@{} reporting:reporting completion:^(NSError *error, NSInteger status) {
-        // HTTP success is final even when the API's JSON contains errorFound.
-        BOOL success = !error && status >= 200 && status < 300;
+    [self bgPostPayload:@{} reporting:reporting stepReplacement:NO completion:^(NSData *data, NSError *error, NSInteger status) {
+        BOOL success = !error && status > 0 && status != 401 && status != 403 &&
+            BLEGlucoseUploadResult(status, data) != BLEGlucoseDeliveryFailed;
         if (isBP) [self bgRecord:success ? @"bp_history_upload_completed" : @"bp_history_upload_failed" details:@{@"count":@(readings.count), @"status":@(status)}];
         completion(success);
     }];
@@ -2243,6 +2250,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
 
 - (void)bgPost:(NSDictionary *)payload reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion {
     [self bgPostPayload:payload reporting:reporting stepReplacement:NO completion:^(NSData *data, NSError *error, NSInteger status) {
+        if (!error && (status < 200 || status >= 300)) error = [self bgError:[NSString stringWithFormat:@"HTTP %ld", (long)status]];
         completion(error, status);
     }];
 }
@@ -2351,9 +2359,7 @@ static BOOL BGHeartRateDuplicate(NSData *data, NSInteger status) {
     __block UIBackgroundTaskIdentifier backgroundTask = UIBackgroundTaskInvalid;
     __block NSURLSessionDataTask *task;
     task = [self.bgSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-        NSInteger status = http.statusCode;
-        if (!stepReplacement && !error && (status < 200 || status >= 300)) error = [self bgError:[NSString stringWithFormat:@"HTTP %ld", (long)status]];
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.bgRequests removeObject:task];
             if (self.bgStepRequest == task) self.bgStepRequest = nil;

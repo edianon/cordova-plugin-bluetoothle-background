@@ -102,7 +102,8 @@ final class BLEBackgroundReadingMonitor {
 
     static JSONObject valid(JSONObject options) {
         if (options == null || !BLEBackgroundRecovery.validSession(options.optJSONObject("session"), BLEBackgroundService.now()) ||
-            !options.optString("deviceId").matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) return null;
+            !options.optString("deviceId").matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}") ||
+            !BLEBackgroundReporting.validSerialPrefix(options)) return null;
         for (String key : Arrays.asList("patientId", "device", "readingType", "source")) if (options.optString(key).isEmpty()) return null;
         try {
             URI uri = new URI(options.getString("url"));
@@ -363,12 +364,12 @@ final class BLEBackgroundReadingMonitor {
     }
 
     private void updateOximeterReading(JSONObject reading) {
-        if (reading == null) return;
         if (oximeterCandidate == null) {
+            if (reading == null) return;
             event("reading_started");
             if (options.optBoolean("notifyStarted", true)) host.oximeterStarted();
         }
-        oximeterCandidate = reading;
+        if (reading != null) oximeterCandidate = reading;
         oximeterWakeLock.acquire(5000);
         main.removeCallbacks(oximeterQuietPeriod);
         main.postDelayed(oximeterQuietPeriod, 2000);
@@ -397,6 +398,7 @@ final class BLEBackgroundReadingMonitor {
                 host.notification(true, kind.readingName + " reading received", message);
             }
             if (uploads.size() >= 4) { event("upload_busy"); return; }
+            reading.put("serial", BLEBackgroundReporting.serialForUpload(reading.getString("serial"), options));
             byte[] body = new JSONObject().put("readings", new JSONArray().put(reading)).toString().getBytes(StandardCharsets.UTF_8);
             Upload upload = new Upload(options, body);
             uploads.add(upload);

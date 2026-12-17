@@ -10,9 +10,19 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Iterator;
 
-/** One POST, no redirects, automatic retries, response logging or payload augmentation. */
+/** Builds native reading identifiers and sends a single POST without redirects or retries. */
 public final class BLEBackgroundReporting {
     public interface Transport { HttpURLConnection open(URL url) throws Exception; }
+
+    static boolean validSerialPrefix(JSONObject options) {
+        return !options.has("serialPrefix") || options.opt("serialPrefix") instanceof String;
+    }
+
+    static String serialForUpload(String serial, JSONObject options) {
+        Object prefix = options.opt("serialPrefix");
+        return prefix instanceof String ? (String) prefix + serial : serial;
+    }
+
     public static byte[] body(JSONObject reporting, JSONObject incident, String appState) throws JSONException {
         if (reporting.has("body")) {
             if ("preflight".equals(incident.optString("event"))) throw new JSONException("Preflight is unavailable with reporting.body; it could perform the configured action.");

@@ -22,6 +22,8 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 - (void)bgCreateManager;
 - (void)bgRecord:(NSString *)event details:(NSDictionary *)details;
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion;
+- (void)bgSendRequest:(NSURLRequest *)request stepReplacement:(BOOL)stepReplacement
+    completion:(void (^)(NSData *, NSError *, NSInteger))completion;
 - (void)bgPrepareJumpers;
 - (void)bgUploadLiveReading:(NSDictionary *)reading jumper:(BLEBackgroundJumper *)jumper;
 - (void)bgScheduleOximeterQuietPeriod:(dispatch_block_t)completion;
@@ -91,6 +93,26 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 - (void)connectPeripheral:(FakePeripheral *)peripheral options:(NSDictionary *)options { self.connects++; peripheral.state = CBPeripheralStateConnecting; }
 - (NSArray *)retrievePeripheralsWithIdentifiers:(NSArray *)identifiers { return self.cached ?: @[]; }
 @end
+@interface FakeLiveUploadTask : NSObject
+- (void)resume;
+@end
+@implementation FakeLiveUploadTask
+- (void)resume {}
+@end
+
+@interface FakeLiveUploadSession : NSObject
+@property(nonatomic) NSURLRequest *request;
+@property(nonatomic, copy) void (^reply)(NSData *, NSURLResponse *, NSError *);
+- (id)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completion;
+@end
+@implementation FakeLiveUploadSession
+- (id)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completion {
+    self.request = request;
+    self.reply = completion;
+    return FakeLiveUploadTask.new;
+}
+@end
+
 @interface TestPlugin : BLEBackgroundPlugin
 @property(nonatomic) NSMutableArray *testEvents;
 @property(nonatomic) NSMutableArray *posts;
@@ -99,8 +121,9 @@ static void check(BOOL condition, NSString *message) { checks++; if (!condition)
 @property(nonatomic, copy) void (^incidentReply)(NSError *, NSInteger);
 @property(nonatomic) NSMutableArray *historyPosts;
 @property(nonatomic) NSMutableArray<NSNumber *> *historyStatuses;
-@property(nonatomic, copy) void (^historyReply)(NSError *, NSInteger);
+@property(nonatomic, copy) void (^historyReply)(NSData *, NSError *, NSInteger);
 @property(nonatomic) BOOL deferHistoryReply;
+@property(nonatomic) FakeLiveUploadSession *historySession;
 @property(nonatomic) NSMutableArray<NSURLRequest *> *stepRequests;
 @property(nonatomic) NSMutableArray<NSURLRequest *> *heartRateRequests;
 @property(nonatomic) NSDate *heartRateNotificationTime;
@@ -185,20 +208,25 @@ static TestPlugin *launchPlugin;
     self.stepTimer = completion;
 }
 - (void)bgPost:(NSDictionary *)incident reporting:(NSDictionary *)reporting completion:(void (^)(NSError *, NSInteger))completion {
-    if (reporting[@"body"][@"readings"]) {
-        [self.historyPosts addObject:reporting];
-        if (self.deferHistoryReply) { self.historyReply = completion; return; }
-        NSInteger status = self.historyStatuses.count ? self.historyStatuses.firstObject.integerValue : 200;
-        if (self.historyStatuses.count) [self.historyStatuses removeObjectAtIndex:0];
-        completion(nil, status);
-        return;
-    }
     [self.posts addObject:incident];
     if (self.deferIncidentReply) { self.incidentReply = completion; return; }
     completion(self.httpFailure ? [NSError errorWithDomain:@"MockHTTP" code:503 userInfo:nil] : nil, self.httpFailure ? 503 : 200);
 }
 - (void)bgSendRequest:(NSURLRequest *)request stepReplacement:(BOOL)stepReplacement
     completion:(void (^)(NSData *, NSError *, NSInteger))completion {
+    if (!stepReplacement && [request.URL.path isEqual:@"/reading"]) {
+        NSDictionary *body = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil];
+        [self.historyPosts addObject:body];
+        if (self.historySession) {
+            [super bgSendRequest:request stepReplacement:NO completion:completion];
+            return;
+        }
+        if (self.deferHistoryReply) { self.historyReply = completion; return; }
+        NSInteger status = self.historyStatuses.count ? self.historyStatuses.firstObject.integerValue : 200;
+        if (self.historyStatuses.count) [self.historyStatuses removeObjectAtIndex:0];
+        completion(nil, nil, status);
+        return;
+    }
     if ([request.URL.path isEqual:@"/heart-rate"]) {
         check(!stepReplacement, @"heart-rate upload uses the standard request transport");
         [self.heartRateRequests addObject:request];
@@ -780,6 +808,7 @@ static void testAdvertisedHistorySerial(void) {
     NSMutableDictionary *state = historyState().mutableCopy;
     NSMutableDictionary *options = [state[@"urionBPHistory"] mutableCopy];
     options[@"iosSerialSource"] = @"manufacturerData";
+    options[@"serialPrefix"] = @"smtest";
     state[@"urionBPHistory"] = options;
 
     UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
@@ -822,6 +851,7 @@ static void testAdvertisedHistorySerial(void) {
     options[@"session"] = refreshedSession;
     [plugin backgroundSetUrionBPHistory:stepsCommand(options)];
     check([store.state[@"urionBPHistory"][@"advertisedSerial"] isEqual:serial] &&
+        [store.state[@"urionBPHistory"][@"serialPrefix"] isEqual:@"smtest"] &&
         [store.state[@"urionBPHistory"][@"session"] isEqual:refreshedSession],
         @"refreshing the same account and watch credentials retains the observed serial");
 
@@ -830,7 +860,8 @@ static void testAdvertisedHistorySerial(void) {
     watch = peripheral(YES);
     plugin = TestPlugin.new;
     [plugin prepare:store.state store:store central:manager];
-    [plugin setValue:MemoryStore.new forKey:@"bgHistoryStore"];
+    MemoryStore *historyStore = MemoryStore.new;
+    [plugin setValue:historyStore forKey:@"bgHistoryStore"];
     restore(plugin, manager, watch);
     check(watch.discoveries == 0 && !watch.lastRead && watch.writes.count == 1 &&
         ((const uint8_t *)[watch.writes[0] bytes])[0] == 0x14,
@@ -838,8 +869,11 @@ static void testAdvertisedHistorySerial(void) {
     notifyHistory(plugin, watch, bpPacket(0x14, 102, 115));
     notifyHistory(plugin, watch, bpPacket(0x14, UINT32_MAX, 0));
     [plugin peripheral:(id)watch didWriteValueForCharacteristic:((FakeService *)watch.services[0]).characteristics[1] error:nil];
-    NSDictionary *reading = [plugin.historyPosts.firstObject[@"body"][@"readings"] firstObject];
-    check([reading[@"serial"] isEqual:serial], @"native BP upload uses the advertisement-derived serial");
+    NSDictionary *reading = [plugin.historyPosts.firstObject[@"readings"] firstObject];
+    NSString *uploadSerial = [@"smtest" stringByAppendingString:serial];
+    check([reading[@"serial"] isEqual:uploadSerial], @"Native BP upload adds the saved test prefix to the advertised serial");
+    check([historyStore.state[@"timestamps"][uploadSerial] isEqual:@102] && !historyStore.state[@"timestamps"][serial],
+        @"A test upload advances the cursor for its own serial");
 
     [plugin backgroundSetSession:stepsCommand(@{@"accountId":@"other-patient", @"expiresAt":@4000000000})];
     check(!store.state[@"urionBPHistory"], @"account change clears the saved serial and upload configuration");
@@ -948,10 +982,26 @@ static void testAdvertisedSerialRecoveryEdges(void) {
     }
 }
 
+static void completeHistoryResponse(FakeLiveUploadSession *session, NSInteger status, NSDictionary *body) {
+    check(session.reply != nil, @"The native history request reached the HTTP transport");
+    NSData *data = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:session.request.URL statusCode:status
+        HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    void (^reply)(NSData *, NSURLResponse *, NSError *) = session.reply;
+    session.reply = nil;
+    reply(data, response, nil);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+}
+
 static void testBackgroundHistory(void) {
     UIApplication.sharedApplication.applicationState = UIApplicationStateBackground;
     NSString *serial = @"bpwcbbf612f15f3";
-    for (NSString *mode in @[@"success", @"probeFailure", @"batchFailure", @"sameSecond", @"accountMismatch", @"handoff"]) {
+    for (NSString *mode in @[@"success", @"probeFailure", @"batchFailure", @"sameSecond", @"accountMismatch", @"handoff",
+        @"duplicateProbe", @"probeRejected", @"mixedBatch", @"credentialRejected"]) {
+        BOOL duplicateProbe = [mode isEqual:@"duplicateProbe"];
+        BOOL probeRejected = [mode isEqual:@"probeRejected"];
+        BOOL mixedBatch = [mode isEqual:@"mixedBatch"];
+        BOOL credentialRejected = [mode isEqual:@"credentialRejected"];
         NSMutableDictionary *state = historyState().mutableCopy;
         NSMutableDictionary *bpOptions = [state[@"urionBPHistory"] mutableCopy];
         bpOptions[@"uploadNotifications"] = @{@"bloodPressure":@{@"title":@"Watch upload", @"body":@"Blood pressure uploaded"}};
@@ -974,6 +1024,11 @@ static void testBackgroundHistory(void) {
         information.characteristics = @[];
         [plugin prepare:state store:[MemoryStore new] central:manager];
         [plugin setValue:cursor forKey:@"bgHistoryStore"];
+        if (duplicateProbe || probeRejected || mixedBatch || credentialRejected) {
+            plugin.historySession = [FakeLiveUploadSession new];
+            [plugin setValue:plugin.historySession forKey:@"bgSession"];
+            [plugin setValue:NSMutableSet.set forKey:@"bgRequests"];
+        }
         restore(plugin, manager, device);
         if ([mode isEqual:@"accountMismatch"]) {
             check(device.discoveries == 0 && !device.lastRead && !device.writes.count, @"history cannot start under another account");
@@ -994,6 +1049,7 @@ static void testBackgroundHistory(void) {
         NSData *record = bpPacket(0x14, 102, 115);
         NSMutableData *tail = [[record subdataWithRange:NSMakeRange(8, 8)] mutableCopy];
         [tail appendData:bpPacket(0x14, [mode isEqual:@"sameSecond"] ? 102 : 101, 120)];
+        if (mixedBatch) [tail appendData:bpPacket(0x14, 100, 123)];
         [tail appendData:bpPacket(0x14, 99, 130)];
         [tail appendData:bpPacket(0x14, UINT32_MAX, 0)];
         notifyHistory(plugin, device, bpPacket(0x42, 0, 0));
@@ -1003,22 +1059,42 @@ static void testBackgroundHistory(void) {
             @"history does not consume SOS and the ACK waits for the pending GATT write");
         [plugin peripheral:(id)device didWriteValueForCharacteristic:((FakeService *)device.services[0]).characteristics[1] error:nil];
         check(device.writes.count == 2 && ((const uint8_t *)[device.writes[1] bytes])[0] == 0x42, @"queued SOS ACK runs after the history command write");
-        NSDictionary *probe = [plugin.historyPosts.firstObject[@"body"][@"readings"] firstObject];
+        NSDictionary *probe = [plugin.historyPosts.firstObject[@"readings"] firstObject];
         check([probe[@"serial"] isEqual:serial] && [probe[@"manual"] isEqual:@"false"] &&
             [probe[@"timezone"] isEqual:NSTimeZone.localTimeZone.name] && [probe[@"readingValue"][@"pulseRate"] isEqual:@81],
             @"native payload uses the watch serial, current time zone and API field names");
         if ([mode isEqual:@"handoff"]) {
             [plugin bgEnterForeground];
-            plugin.historyReply(nil, 200);
+            plugin.historyReply(nil, nil, 200);
             plugin.historyReply = nil;
         }
-        BOOL onePost = [mode isEqual:@"probeFailure"] || [mode isEqual:@"handoff"];
-        check(plugin.historyPosts.count == (onePost ? 1 : 2), @"only a successful and current probe allows the batch");
+        if (plugin.historySession) {
+            NSDictionary *duplicate = @{@"message":@"DUPLICATE reading"};
+            NSDictionary *rejection = @{@"error":@"possible_malformed_reading"};
+            if (duplicateProbe || credentialRejected) {
+                completeHistoryResponse(plugin.historySession, credentialRejected ? 401 : 409,
+                    @{@"rawResponse":@{@"errorFound":@[duplicate]}});
+                if (duplicateProbe) completeHistoryResponse(plugin.historySession, 201, @{});
+            } else if (probeRejected) {
+                completeHistoryResponse(plugin.historySession, 200, @{@"errorFound":@[rejection]});
+            } else {
+                completeHistoryResponse(plugin.historySession, 201, @{});
+                check([plugin.historyPosts.lastObject[@"readings"] count] == 2, @"The remaining readings are sent in a batch");
+                completeHistoryResponse(plugin.historySession, 200, @{@"errorFound":@[duplicate, rejection]});
+            }
+        }
+        BOOL onePost = [mode isEqual:@"probeFailure"] || [mode isEqual:@"handoff"] || probeRejected || credentialRejected;
+        check(plugin.historyPosts.count == (onePost ? 1 : 2),
+            [@"Only a successful and current probe allows the batch: " stringByAppendingString:mode]);
         check(plugin.uploadNotifications.count == 0, @"routine BP history never shows a local notification");
-        NSInteger expectedCursor = [mode isEqual:@"success"] ? 102 : [mode isEqual:@"batchFailure"] ? 101 : 99;
-        check([cursor.state[@"timestamps"][serial] integerValue] == expectedCursor, @"persist only the latest safely completed upload timestamp");
+        NSInteger expectedCursor = 99;
+        if ([mode isEqual:@"success"] || duplicateProbe) expectedCursor = 102;
+        else if ([mode isEqual:@"batchFailure"]) expectedCursor = 101;
+        else if (mixedBatch) expectedCursor = 100;
+        check([cursor.state[@"timestamps"][serial] integerValue] == expectedCursor,
+            [@"Persist only the latest safely completed upload timestamp: " stringByAppendingString:mode]);
         if ([mode isEqual:@"success"]) {
-            NSArray *remaining = plugin.historyPosts[1][@"body"][@"readings"];
+            NSArray *remaining = plugin.historyPosts[1][@"readings"];
             check([probe[@"value"] isEqual:@[@120,@75,@81]] && remaining.count == 1 &&
                 [probe[@"date"] hasSuffix:@"Z"] && [remaining[0][@"date"] hasSuffix:@"Z"] &&
                 [probe[@"date"] compare:remaining[0][@"date"]] == NSOrderedAscending,
@@ -1275,14 +1351,14 @@ static void testBackgroundPOHistory(void) {
             @"PO ignores BP replies and does not consume SOS or bypass its pending write callback");
         [plugin peripheral:(id)device didWriteValueForCharacteristic:(id)write error:nil];
         check(device.writes.count == 3 && [device.writes.lastObject isEqualToData:bpPacket(0x42, 0, 0)], @"SOS ACK uses the shared write queue during PO");
-        NSDictionary *probe = [plugin.historyPosts.firstObject[@"body"][@"readings"] firstObject];
+        NSDictionary *probe = [plugin.historyPosts.firstObject[@"readings"] firstObject];
         check([probe[@"serial"] isEqual:serial] && [probe[@"readingType"] isEqual:@"po-reading"] &&
             [probe[@"device"] isEqual:options[@"device"]] && [probe[@"source"] isEqual:options[@"source"]] &&
             [probe[@"manual"] isEqual:@"false"] && [probe[@"value"] isEqual:@[@96, @0]], @"PO uploads the oldest eligible sample first");
         check(plugin.historyPosts.count == statuses.count, @"PO only sends the batch after a successful probe");
         check(plugin.uploadNotifications.count == 0, @"routine PO history never shows a local notification");
         if (statuses.count == 2) {
-            NSArray *batch = plugin.historyPosts.lastObject[@"body"][@"readings"];
+            NSArray *batch = plugin.historyPosts.lastObject[@"readings"];
             check(batch.count == 3 && [batch.lastObject[@"value"] isEqual:@[@99, @0]], @"PO sends all remaining samples in one batch");
         }
         uint32_t expected = statuses.count == 1 ? midnight : midnight + ([statuses.lastObject isEqual:@204] ? 23 : 1) * 3600;
@@ -1324,7 +1400,7 @@ static void testBackgroundPOHistory(void) {
                     @"retry a changed value at the latest timestamp after HTTP failure, then skip it after success");
                 check(plugin.uploadNotifications.count == (attempt == 0 ? 0 : 1),
                     @"only the successful changed PO slot shows a confirmation");
-                NSArray *updated = plugin.historyPosts.lastObject[@"body"][@"readings"];
+                NSArray *updated = plugin.historyPosts.lastObject[@"readings"];
                 check(updated.count == 1 && [updated.firstObject[@"value"] isEqual:@[@98, @0]],
                     @"the same-slot update posts only the changed sample");
                 check([poCursor.state[@"accounts"][@"synthetic-patient"][serial]
@@ -1462,6 +1538,26 @@ static void testBackgroundGlucoseClockAndCredentials(void) {
         callbackId:@"new" className:@"BluetoothLePlugin" methodName:@"backgroundSyncEmpecsGlucoseCredential"];
     [plugin backgroundSyncEmpecsGlucoseCredential:newToken];
     check(glucoseStore.state == nil && [plugin valueForKey:@"bgGlucoseOptions"] == nil, @"A replaced credential revokes glucose recovery");
+}
+
+static void testLiveReadingSerialPrefix(void) {
+    TestPlugin *plugin = TestPlugin.new;
+    [plugin prepare:@{} store:MemoryStore.new central:central()];
+    FakeLiveUploadSession *session = FakeLiveUploadSession.new;
+    [plugin setValue:session forKey:@"bgSession"];
+    NSDictionary *options = @{@"url":@"https://example.invalid/readings", @"headers":@{}, @"serialPrefix":@"smtest"};
+    [plugin setValue:options forKey:@"bgGlucoseOptions"];
+    [plugin setValue:options forKeyPath:@"bgThermometer.options"];
+    [plugin setValue:options forKeyPath:@"bgOximeter.options"];
+    for (NSString *sensor in @[@"bgGlucoseOptions", @"bgThermometer", @"bgOximeter"]) {
+        id jumper = [sensor isEqual:@"bgGlucoseOptions"] ? nil : [plugin valueForKey:sensor];
+        NSDictionary *reading = @{@"serial":@"test-device", @"value":@[@42]};
+        [plugin bgUploadLiveReading:reading jumper:jumper];
+        NSDictionary *body = [NSJSONSerialization JSONObjectWithData:session.request.HTTPBody options:0 error:nil];
+        check([body[@"readings"][0][@"serial"] isEqual:@"smtesttest-device"] &&
+            [reading[@"serial"] isEqual:@"test-device"], @"Live uploads prefix the outgoing copy and retain the original serial");
+    }
+    session.reply = nil;
 }
 
 static void testThermometerFirstReading(void) {
@@ -1618,6 +1714,11 @@ static void testOximeterStream(void) {
     notify.notifying = YES;
     [plugin peripheral:(id)oximeter didUpdateNotificationStateForCharacteristic:(id)notify error:nil];
     check(oximeter.subscriptions == 1 && !oximeter.lastRead, @"The oximeter subscribes directly to the reading stream");
+    const uint8_t outOfRange[] = {0x81, 0, 0, 0};
+    notify.value = [NSData dataWithBytes:outOfRange length:sizeof(outOfRange)];
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.oximeterQuietCompletion == nil && plugin.watchDiagnostics.count == 1,
+        @"An out-of-range packet cannot start a reading");
     const uint8_t first[] = {0x81, 80, 96, 0};
     notify.value = [NSData dataWithBytes:first length:sizeof(first)];
     [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
@@ -1625,14 +1726,29 @@ static void testOximeterStream(void) {
     check(firstCheck != nil && plugin.watchDiagnostics.count == 2 &&
         [plugin.watchDiagnostics.lastObject[@"message"][@"body"] isEqual:@"Your reading will be uploaded after you remove your finger from the pulse oximeter."],
         @"The first sample schedules the quiet check and posts the instructions");
+    notify.value = [NSData dataWithBytes:outOfRange length:sizeof(outOfRange)];
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.oximeterQuietCompletion != firstCheck && !plugin.oximeterReadings.count && plugin.watchDiagnostics.count == 2,
+        @"An out-of-range measurement packet keeps the active stream open");
+    dispatch_block_t extendedCheck = plugin.oximeterQuietCompletion;
     const uint8_t last[] = {0x81, 83, 98, 0};
     notify.value = [NSData dataWithBytes:last length:sizeof(last)];
     [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
-    check(plugin.oximeterQuietCompletion != firstCheck && !plugin.oximeterReadings.count && plugin.watchDiagnostics.count == 2,
+    check(plugin.oximeterQuietCompletion != extendedCheck && !plugin.oximeterReadings.count && plugin.watchDiagnostics.count == 2,
         @"The next sample rearms the timer without posting or uploading");
+    dispatch_block_t validCheck = plugin.oximeterQuietCompletion;
+    notify.value = [NSData dataWithBytes:outOfRange length:sizeof(outOfRange)];
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.oximeterQuietCompletion != validCheck, @"Trailing out-of-range measurement packets also extend the wait");
+    dispatch_block_t finalCheck = plugin.oximeterQuietCompletion;
+    const uint8_t otherFrame[] = {0x80, 0, 0, 0};
+    notify.value = [NSData dataWithBytes:otherFrame length:sizeof(otherFrame)];
+    [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
+    check(plugin.oximeterQuietCompletion == finalCheck, @"Other packet types do not count as measurement activity");
     plugin.oximeterQuietCompletion();
     check(plugin.oximeterReadings.count == 1 && [plugin.oximeterReadings.firstObject[@"value"] isEqual:@[@98, @83]],
         @"The end of the quiet period uploads only the last valid pair");
+    notify.value = [NSData dataWithBytes:last length:sizeof(last)];
     [plugin peripheral:(id)oximeter didUpdateValueForCharacteristic:(id)notify error:nil];
     dispatch_block_t interrupted = plugin.oximeterQuietCompletion;
     oximeter.state = CBPeripheralStateDisconnected;
@@ -1956,6 +2072,7 @@ int main(void) {
         testBackgroundSOSAlerts();
         testGlucoseConnectionNotifications();
         testBackgroundGlucoseClockAndCredentials();
+        testLiveReadingSerialPrefix();
         testThermometerFirstReading();
         testThermometerRestoration();
         testOximeterStream();

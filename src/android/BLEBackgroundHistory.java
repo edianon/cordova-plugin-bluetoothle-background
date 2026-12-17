@@ -94,6 +94,8 @@ public final class BLEBackgroundHistory {
     }
     public static void validateOptions(JSONObject options) throws Exception {
         validateEndpoint(options.getString("url"), options.getJSONObject("headers"));
+        if (!BLEBackgroundReporting.validSerialPrefix(options))
+            throw new IllegalArgumentException("The history serial prefix must be a string.");
         if (options.has("androidSerialSource") && !"deviceAddress".equals(options.opt("androidSerialSource")))
             throw new IllegalArgumentException("Invalid Android history serial source.");
         for (String name : Arrays.asList("device", "readingType", "source"))

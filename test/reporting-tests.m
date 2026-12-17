@@ -83,6 +83,10 @@ static void testPreflightAndErrors(void) {
 int main(void) {
     @autoreleasepool {
         testDefaultEnvelope(); testCustomBody(); testPreflightAndErrors();
+        check([[BLEBackgroundReporting serialForUpload:@"jpo11223344abcd" options:@{@"serialPrefix":@"smtest"}]
+            isEqual:@"smtestjpo11223344abcd"], @"Test prefix goes before the device serial");
+        check([[BLEBackgroundReporting serialForUpload:@"M1" options:@{}] isEqual:@"M1"], @"Existing configurations use the raw serial");
+        check(![BLEBackgroundReporting validSerialPrefix:@{@"serialPrefix":@123}], @"Reject non-string prefix values");
         printf("Native HTTP request tests passed (%lu checks). No Bluetooth or network used.\n", (unsigned long)checks);
     }
     return 0;

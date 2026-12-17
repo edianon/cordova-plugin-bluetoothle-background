@@ -431,6 +431,8 @@ public final class BLEBackgroundService extends Service {
     }); }
     private void startHistory(BluetoothGatt value, String serial) {
         if (!current(value) || !running || stopping || !authorized()) return;
+        JSONObject historyOptions = recovery.history(now());
+        if (historyOptions == null) return;
         history = new BLEBackgroundHistory(new BLEBackgroundHistory.Host() {
             @Override public JSONObject options() { return running && !stopping && current(value) ? recovery.history(BLEBackgroundService.now()) : null; }
             @Override public JSONObject cursor(String watchSerial, int kind) throws Exception { return recovery.cursor(watchSerial, kind); }
@@ -441,7 +443,8 @@ public final class BLEBackgroundService extends Service {
             }
             @Override public void later(Runnable work, int milliseconds) { main.postDelayed(work, milliseconds); }
             @Override public void upload(JSONObject options, JSONArray readings, BLEBackgroundProtocol.Done done) {
-                postBytes(options, BLEBackgroundProtocol.object("readings", readings).toString().getBytes(StandardCharsets.UTF_8), done);
+                byte[] body = BLEBackgroundProtocol.object("readings", readings).toString().getBytes(StandardCharsets.UTF_8);
+                requestBytes("POST", options, body, HttpRequestKind.WATCH_HISTORY, (error, status, response) -> done.complete(error));
             }
             @Override public void replaceSteps(JSONObject options, JSONObject payload, BLEBackgroundProtocol.Done done) {
                 BLEBackgroundHistory attempt = history;
@@ -455,7 +458,7 @@ public final class BLEBackgroundService extends Service {
             }
             @Override public Instant now() { return Instant.now(); }
             @Override public ZoneId phoneZone() { return ZoneId.systemDefault(); }
-        }, serial);
+        }, BLEBackgroundReporting.serialForUpload(serial, historyOptions));
         int earlyNotifications = notificationsBeforeIdentity;
         notificationsBeforeIdentity = 0;
         history.start(earlyNotifications);
@@ -557,15 +560,16 @@ public final class BLEBackgroundService extends Service {
             } catch (RuntimeException error) { record("bluetooth_unavailable", new JSONObject()); }
         }
     };
+    private enum HttpRequestKind { SOS, WATCH_HISTORY, STEP_REPLACEMENT }
     private interface HttpReply { void complete(String error, int status, byte[] response); }
     private final class HttpJob {
-        final boolean stepReplacement;
+        final HttpRequestKind kind;
         volatile HttpURLConnection connection;
         volatile boolean cancelled;
         Future<?> work;
         boolean finished;
         HttpReply completion;
-        HttpJob(boolean stepReplacement) { this.stepReplacement = stepReplacement; }
+        HttpJob(HttpRequestKind kind) { this.kind = kind; }
         void finish(String error, int status, byte[] response) {
             if (finished) return;
             finished = true;
@@ -583,7 +587,7 @@ public final class BLEBackgroundService extends Service {
     }
     private void cancelStepRequests() {
         for (HttpJob job : new ArrayList<>(httpJobs)) {
-            if (job.stepReplacement) job.cancel("Step replacement lost the watch connection.");
+            if (job.kind == HttpRequestKind.STEP_REPLACEMENT) job.cancel("Step replacement lost the watch connection.");
         }
     }
     private void postIncident(JSONObject reporting, JSONObject incident, HttpReply completion) {
@@ -591,18 +595,15 @@ public final class BLEBackgroundService extends Service {
         final byte[] body;
         try { body = BLEBackgroundReporting.body(reporting, incident, events == null ? "background" : events.appState()); }
         catch (Exception error) { completion.complete("Preflight is unavailable with reporting.body.", 0, null); return; }
-        requestBytes("POST", reporting, body, false, completion);
+        requestBytes("POST", reporting, body, HttpRequestKind.SOS, completion);
     }
-    private void postBytes(JSONObject reporting, byte[] body, BLEBackgroundProtocol.Done completion) {
-        requestBytes("POST", reporting, body, false, (error, status, response) -> completion.complete(error));
-    }
-    private void requestBytes(String method, JSONObject reporting, byte[] body, boolean stepReplacement, HttpReply completion) {
+    private void requestBytes(String method, JSONObject reporting, byte[] body, HttpRequestKind kind, HttpReply completion) {
         if (!authorized()) { completion.complete("Recovery expired or disabled.", 0, null); return; }
         final JSONObject requestConfiguration = configuration;
         final double credentialExpiry = configuration.has("restoration") ? Math.min(
             configuration.optJSONObject("restoration").optDouble("expiresAt"), recovery.session().optDouble("expiresAt")) : Double.POSITIVE_INFINITY;
         if (wakeLock != null) wakeLock.acquire(reporting.optInt("timeoutMs", 8000) + 1000L);
-        HttpJob job = new HttpJob(stepReplacement); job.completion = completion; httpJobs.add(job);
+        HttpJob job = new HttpJob(kind); job.completion = completion; httpJobs.add(job);
         main.postDelayed(() -> { if (!job.finished) job.cancel("HTTP request timed out; delivery is unconfirmed."); }, reporting.optInt("timeoutMs", 8000));
         try {
             job.work = network.submit(() -> {
@@ -620,22 +621,29 @@ public final class BLEBackgroundService extends Service {
                         BLEBackgroundReporting.request(reporting, body, transport);
                     if (job.cancelled || Thread.currentThread().isInterrupted()) { job.connection.disconnect(); return; }
                     if (now() >= credentialExpiry) { job.connection.disconnect(); throw new SecurityException("Credential expired."); }
-                    if (!stepReplacement && body != null) status = BLEBackgroundReporting.send(job.connection, body);
+                    if (kind == HttpRequestKind.SOS) status = BLEBackgroundReporting.send(job.connection, body);
                     else {
                         try {
                             if (body != null) BLEBackgroundReporting.writeBody(job.connection, body);
                             status = job.connection.getResponseCode();
-                            if (body != null || ("GET".equals(method) && status >= 200 && status < 300)) {
+                            boolean historyAuthRejected = kind == HttpRequestKind.WATCH_HISTORY && (status == 401 || status == 403);
+                            if (!historyAuthRejected && (body != null || ("GET".equals(method) && status >= 200 && status < 300))) {
                                 InputStream stream = status >= 400 ? job.connection.getErrorStream() : job.connection.getInputStream();
-                                if (stream != null) response = readStepResponse(stream);
+                                if (stream != null) response = readResponse(stream);
                             }
                         } finally { job.connection.disconnect(); }
                     }
-                    if (!stepReplacement && (status < 200 || status >= 300)) error = "HTTP " + status;
-                    if (!stepReplacement && (status == 401 || status == 403)) main.post(() -> {
-                        if (job.cancelled || job.finished || configuration != requestConfiguration) return;
-                        record("recovery_credentials_rejected", new JSONObject()); revoke();
-                    });
+                    if (kind != HttpRequestKind.STEP_REPLACEMENT && (status == 401 || status == 403)) {
+                        error = "HTTP " + status;
+                        main.post(() -> {
+                            if (job.cancelled || job.finished || configuration != requestConfiguration) return;
+                            record("recovery_credentials_rejected", new JSONObject()); revoke();
+                        });
+                    } else if (kind == HttpRequestKind.WATCH_HISTORY) {
+                        String responseText = response == null ? null : new String(response, StandardCharsets.UTF_8);
+                        if (BLEBackgroundGlucose.delivery(status, responseText) == BLEBackgroundGlucose.Delivery.FAILED)
+                            error = "Watch history upload was rejected.";
+                    } else if (kind == HttpRequestKind.SOS && (status < 200 || status >= 300)) error = "HTTP " + status;
                 } catch (Exception failure) { error = "HTTP delivery failed: " + failure.getClass().getSimpleName(); }
                 final String result = error;
                 final int responseStatus = status;
@@ -644,12 +652,12 @@ public final class BLEBackgroundService extends Service {
             });
         } catch (RejectedExecutionException error) { job.finish("HTTP delivery capacity exceeded.", 0, null); }
     }
-    private static byte[] readStepResponse(InputStream stream) throws IOException {
+    private static byte[] readResponse(InputStream stream) throws IOException {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (InputStream input = stream) {
             byte[] buffer = new byte[4096];
             for (int count; (count = input.read(buffer)) != -1;) {
-                if (output.size() + count > 1_048_576) throw new IOException("Step response too large.");
+                if (output.size() + count > 1_048_576) throw new IOException("HTTP response too large.");
                 output.write(buffer, 0, count);
             }
         }
@@ -659,7 +667,7 @@ public final class BLEBackgroundService extends Service {
         BLEBackgroundProtocol.Done done) {
         try {
             stepsDiagnostic("lookup", null, 0);
-            requestBytes("GET", BLEBackgroundSteps.lookup(options, payload), null, true, (error, status, response) -> {
+            requestBytes("GET", BLEBackgroundSteps.lookup(options, payload), null, HttpRequestKind.STEP_REPLACEMENT, (error, status, response) -> {
                 if (!current.getAsBoolean()) { done.complete("Step replacement cancelled."); return; }
                 if (error != null || status < 200 || status >= 300) {
                     stepsDiagnostic("lookup", "Could not look up the existing step total.", status);
@@ -684,7 +692,7 @@ public final class BLEBackgroundService extends Service {
         if (!current.getAsBoolean()) { done.complete("Step replacement cancelled."); return; }
         if (!ids.hasNext()) {
             byte[] body = BLEBackgroundProtocol.object("readings", new JSONArray().put(payload)).toString().getBytes(StandardCharsets.UTF_8);
-            requestBytes("POST", options, body, true, (error, status, response) -> {
+            requestBytes("POST", options, body, HttpRequestKind.STEP_REPLACEMENT, (error, status, response) -> {
                 if (!current.getAsBoolean()) { done.complete("Step replacement cancelled."); return; }
                 String outcome = error == null ? BLEBackgroundSteps.uploadOutcome(status, response) : null;
                 String failure = outcome == null ? "Could not upload the step total." : null;
@@ -694,7 +702,7 @@ public final class BLEBackgroundService extends Service {
             return;
         }
         try {
-            requestBytes("DELETE", BLEBackgroundSteps.deletion(options, ids.next()), null, true, (error, status, response) -> {
+            requestBytes("DELETE", BLEBackgroundSteps.deletion(options, ids.next()), null, HttpRequestKind.STEP_REPLACEMENT, (error, status, response) -> {
                 if (!current.getAsBoolean()) { done.complete("Step replacement cancelled."); return; }
                 if (status < 100 || status > 599) {
                     stepsDiagnostic("delete", "No HTTP response to the step deletion.", 0);
